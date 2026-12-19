@@ -326,6 +326,16 @@ export const publicApi = {
           importance: number
         }>
       }>(`delivery/search?q=${encodeURIComponent(query)}${limit ? `&limit=${limit}` : ''}`, { retries: 1 }),
+    placeDetails: (placeId: string) =>
+      api.get<{
+        place_id: string
+        display_name: string
+        address: string
+        latitude: number
+        longitude: number
+        address_type: string
+        importance: number
+      }>(`delivery/location/${encodeURIComponent(placeId)}`, { retries: 1 }),
     calculate: (data: {
       latitude: number
       longitude: number
@@ -345,6 +355,8 @@ export const publicApi = {
         max_radius_miles?: number
         destination_name?: string
         destination_address?: string
+        duration?: string
+        route?: { description: string; encoded_polyline: string }
       }>('delivery/calculate', data),
     circularZones: () =>
       api.get<{
@@ -429,7 +441,7 @@ export const walletApi = {
   getTransactions: (token: string, page = 1, perPage = 20) =>
     api.get<{ transactions: WalletTransaction[]; total: number; pages: number; page: number; per_page: number }>(`wallet/transactions?page=${page}&per_page=${perPage}`, { headers: getAuthHeaders(token) }),
   getSummary: (token: string) =>
-    api.get<{ wallet: WalletAccount; totals: { deposited: number; spent: number }; transactions: WalletTransaction[] }>('wallet/summary', { headers: getAuthHeaders(token) }),
+    api.get<{ wallet: WalletAccount; totals: { deposited: number; spent: number; pending_recharge?: number }; pending_recharge?: number; transactions: WalletTransaction[] }>('wallet/summary', { headers: getAuthHeaders(token) }),
   createRechargeRequest: (token: string, data: { amount: number; payment_reference: string; payment_method?: string }) =>
     api.post<{ recharge: RechargeRequest }>('wallet/recharge/request', data, { headers: getAuthHeaders(token) }),
   initiateMpesaRecharge: (token: string, data: { phone: string; amount: number }) =>

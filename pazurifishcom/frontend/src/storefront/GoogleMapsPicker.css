@@ -1,0 +1,86 @@
+.google-places-search {
+  position: relative;
+}
+
+.google-places-search > label {
+  display: grid;
+  gap: 8px;
+}
+
+.google-places-search input {
+  width: 100%;
+}
+
+.google-places-suggestions {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 4px);
+  right: 0;
+  left: 0;
+  max-height: 260px;
+  overflow: auto;
+  margin: 0;
+  padding: 6px;
+  list-style: none;
+  background: #fff;
+  border: 1px solid #e8e8e8;
+  border-radius: 12px;
+  box-shadow: 0 12px 30px rgb(0 0 0 / 12%);
+}
+
+.google-places-suggestions button {
+  display: grid;
+  width: 100%;
+  gap: 4px;
+  padding: 10px 12px;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.google-places-suggestions button:hover,
+.google-places-suggestions button:focus-visible {
+  background: #fff4ed;
+}
+
+.google-places-suggestions small {
+  color: #777;
+}
+
+.google-map-pin {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.google-map-pin__canvas,
+.google-map-pin iframe {
+  width: 100%;
+  height: 260px;
+  border: 1px solid #e8e8e8;
+  border-radius: 12px;
+}
+
+.google-map-pin iframe {
+  min-height: 240px;
+}
+
+.google-map-pin small {
+  color: #666;
+  line-height: 1.45;
+}
+
+.checkout-route-summary {
+  margin: 8px 0 0;
+  color: #684128;
+  font-size: 0.9rem;
+}
+
+@media (max-width: 600px) {
+  .google-map-pin__canvas,
+  .google-map-pin iframe {
+    height: 220px;
+  }
+}

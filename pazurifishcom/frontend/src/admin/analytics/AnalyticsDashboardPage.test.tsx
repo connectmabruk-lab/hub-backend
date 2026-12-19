@@ -11,21 +11,21 @@ describe('AnalyticsDashboardPage', () => {
     expect(screen.getByText('Total Revenue')).toBeInTheDocument()
     await user.click(screen.getByRole('tab', { name: 'Orders' }))
     expect(screen.getByLabelText('Orders trend chart')).toBeInTheDocument()
-    expect(screen.getByText('Total orders from 01 Dec - 31 Dec 2023')).toBeInTheDocument()
+    expect(screen.getByText('Total orders from 01 Dec - 31 Dec 2026')).toBeInTheDocument()
 
     await user.selectOptions(screen.getByRole('combobox', { name: 'Revenue chart timeframe' }), 'last_7_days')
-    expect(screen.getByText('Total orders from 25 Dec - 31 Dec 2023')).toBeInTheDocument()
+    expect(screen.getByText('Total orders from 25 Dec - 31 Dec 2026')).toBeInTheDocument()
   })
 
   it('updates the donut readout and map callout when a sample region is selected', async () => {
     const user = userEvent.setup()
     render(<AnalyticsDashboardPage />)
 
-    const categoryLegend = screen.getByText('Electronics').closest('button')
+    const categoryLegend = screen.getByText('Raw Fish Butchery').closest('button')
     expect(categoryLegend).not.toBeNull()
     await user.click(categoryLegend!)
-    expect(screen.getAllByText('Electronics')).toHaveLength(2)
-    expect(screen.getByText('$32,042')).toBeInTheDocument()
+    expect(screen.getAllByText('Raw Fish Butchery')).toHaveLength(2)
+    expect(within(screen.getByRole('region', { name: 'Sales by Category' })).getByText('KSh 0')).toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Kenya: 0 customers' }))
     const locationPanel = screen.getByRole('region', { name: /Customers by Location/ })

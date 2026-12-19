@@ -53,10 +53,10 @@ export default function RevenueOverviewCard({
   const peakIndex = points.reduce((peak, point, index) => point[metric] > points[peak][metric] ? index : peak, 0)
   const peak = points[peakIndex]
   const active = points[activeIndex ?? peakIndex]
-  const peakLabel = metric === 'revenue' ? `$${peak.revenue.toLocaleString()}` : peak.orders.toLocaleString()
-  const activeLabel = metric === 'revenue' ? `$${active.revenue.toLocaleString()}` : `${active.orders.toLocaleString()} orders`
+  const peakLabel = metric === 'revenue' ? `KSh ${peak.revenue.toLocaleString()}` : peak.orders.toLocaleString()
+  const activeLabel = metric === 'revenue' ? `KSh ${active.revenue.toLocaleString()}` : `${active.orders.toLocaleString()} orders`
   const tickLabel = (tick: number) => metric === 'revenue'
-    ? tick === 0 ? '$0' : `$${tick / 1000}K`
+    ? tick === 0 ? 'KSh 0' : `KSh ${(tick / 1000).toFixed(0)}K`
     : tick.toLocaleString()
 
   return (

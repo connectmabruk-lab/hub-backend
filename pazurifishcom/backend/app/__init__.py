@@ -199,6 +199,31 @@ def ensure_schema_compatibility():
                     f'Cannot migrate stock_movements.product_id on {dialect}.'
                 )
 
+    if 'recharge_requests' in tables:
+        recharge_columns = {
+            column['name']
+            for column in inspector.get_columns('recharge_requests')
+        }
+        for column_name, ddl in {
+            'verification_source': "ALTER TABLE recharge_requests ADD COLUMN verification_source VARCHAR(40) DEFAULT 'webhook'",
+            'provider_transaction_ref': 'ALTER TABLE recharge_requests ADD COLUMN provider_transaction_ref VARCHAR(200)',
+            'provider_receipt_number': 'ALTER TABLE recharge_requests ADD COLUMN provider_receipt_number VARCHAR(200)',
+            'rejected_by': 'ALTER TABLE recharge_requests ADD COLUMN rejected_by INTEGER',
+            'rejected_at': 'ALTER TABLE recharge_requests ADD COLUMN rejected_at TIMESTAMP',
+        }.items():
+            if column_name not in recharge_columns:
+                with db.engine.begin() as conn:
+                    conn.execute(text(ddl))
+
+    if 'wallet_transactions' in tables:
+        wallet_transaction_columns = {
+            column['name']
+            for column in inspector.get_columns('wallet_transactions')
+        }
+        if 'balance_before' not in wallet_transaction_columns:
+            with db.engine.begin() as conn:
+                conn.execute(text('ALTER TABLE wallet_transactions ADD COLUMN balance_before FLOAT'))
+
     if 'products' in tables:
         product_columns = {column['name'] for column in inspector.get_columns('products')}
         if 'specifications' not in product_columns:
@@ -301,7 +326,11 @@ def ensure_schema_compatibility():
             'description': "ALTER TABLE hero_content ADD COLUMN description VARCHAR(500) DEFAULT ''",
             'cta_label': "ALTER TABLE hero_content ADD COLUMN cta_label VARCHAR(80) DEFAULT ''",
             'cta_url': "ALTER TABLE hero_content ADD COLUMN cta_url VARCHAR(500) DEFAULT ''",
+            'image_url': "ALTER TABLE hero_content ADD COLUMN image_url VARCHAR(500) DEFAULT ''",
             'product_id': "ALTER TABLE hero_content ADD COLUMN product_id INTEGER",
+            'is_published': "ALTER TABLE hero_content ADD COLUMN is_published BOOLEAN DEFAULT TRUE",
+            'created_at': 'ALTER TABLE hero_content ADD COLUMN created_at TIMESTAMP',
+            'updated_at': 'ALTER TABLE hero_content ADD COLUMN updated_at TIMESTAMP',
         }.items():
             if column_name not in hero_columns:
                 with db.engine.begin() as conn:
@@ -1068,7 +1097,8 @@ def create_app():
             migrate_category_display_names(db)
         db.session.commit()
 
-        seed_delivery_locations(db)
+        if seed_initial_catalog_content and catalog_seeding_enabled:
+            seed_delivery_locations(db)
 
     # Bootstrap initial admin user from environment variables
     def get_allowed_admin_emails_local():

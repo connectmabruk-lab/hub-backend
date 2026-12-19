@@ -167,6 +167,7 @@ import { PRIVACY_CONSENT_EVENT } from './lib/privacy-consent'
 import { formatKenyanPhone, normalizeKenyanPhone, toKenyanNationalInput } from './lib/phone'
 import { getLegalSessionId } from './lib/legal-session'
 import { chunkProductIds } from './lib/product-delete-batches'
+import { GoogleMapPin, GooglePlacesSearch, type GooglePlace } from './storefront/GoogleMapsPicker'
 
 const LazyCategoryShopPage = lazy(() => import('./storefront/CategoryShopPage'))
 const LazyLoyaltyPage = lazy(() => import('./storefront/LoyaltyPage'))
@@ -250,29 +251,9 @@ function StorefrontPage() {
     name: '',
     phone: '',
   })
-  const [deliveryZones, setDeliveryZones] = useState<DeliveryZone[]>([])
-  const [allDeliveryDestinations, setAllDeliveryDestinations] = useState<DeliveryDestination[]>([])
-  const [deliveryDestinations, setDeliveryDestinations] = useState<DeliveryDestination[]>([])
-  const [selectedDestination, setSelectedDestination] = useState<DeliveryDestination | null>(null)
-  const [destinationListOpen, setDestinationListOpen] = useState(false)
-  const [deliveryLocationsLoading, setDeliveryLocationsLoading] = useState(false)
   const [searchTerm, setSearchTerm] = useState('')
-  const [locationSuggestions, setLocationSuggestions] = useState<Array<{
-    place_id: string
-    display_name: string
-    latitude: number
-    longitude: number
-    address_type: string
-  }>>([])
-  const [locationSearchLoading, setLocationSearchLoading] = useState(false)
-  const [locationSearchError, setLocationSearchError] = useState('')
-  const [gpsDestination, setGpsDestination] = useState<{
-    place_id: string
-    display_name: string
-    address: string
-    latitude: number
-    longitude: number
-  } | null>(null)
+  const [gpsDestination, setGpsDestination] = useState<GooglePlace | null>(null)
+  const [deliveryRoute, setDeliveryRoute] = useState<{ distance_km: number; duration: string } | null>(null)
   const [buildingLocationDetails, setBuildingLocationDetails] = useState(() => {
     if (typeof window === 'undefined') return ''
     return window.localStorage.getItem('pazuri-checkout-building-details') || ''
@@ -311,7 +292,6 @@ function StorefrontPage() {
   }>({ show: false })
   const [recentlyAddedId, setRecentlyAddedId] = useState<number | null>(null)
   const [cartAnimationKey, setCartAnimationKey] = useState(0)
-  const deliveryDropdownRef = useRef<HTMLDivElement>(null)
   const checkoutIdempotencyRef = useRef('')
   const pollCountRef = useRef(0)
   const [productsRetryCount, setProductsRetryCount] = useState(0)
@@ -422,51 +402,25 @@ function StorefrontPage() {
   }, [hash])
 
   useEffect(() => {
-    if (!checkoutOpen) {
-      setDestinationListOpen(false)
-      return
-    }
+    if (!checkoutOpen) return
     let active = true
     setTermsAcknowledged(false)
     setUsePrepaidBalance(false)
     setCheckoutWalletBalance(null)
     setCheckoutWalletError('')
-    let loadedDeliveryZones: DeliveryZone[] = []
-    setDeliveryLocationsLoading(true)
-    publicApi.delivery.zones()
-      .then(({ zones }) => {
-        loadedDeliveryZones = zones
-        if (active) setDeliveryZones(zones)
-        return publicApi.delivery.destinations()
-      })
-      .then(({ destinations }) => {
-        if (active) {
-          setAllDeliveryDestinations(destinations)
-          setDeliveryDestinations(destinations)
+    const savedPlace = localStorage.getItem('pazuri-checkout-google-place')
+    if (savedPlace) {
+      try {
+        const place = JSON.parse(savedPlace) as GooglePlace
+        if (Number.isFinite(place.latitude) && Number.isFinite(place.longitude) && place.display_name) {
+          setGpsDestination(place)
+          setSearchTerm(place.display_name)
+          void calculateGoogleDeliveryFee(place)
         }
-        // Restore a previously selected destination across refreshes.
-        const saved = localStorage.getItem('pazuri-checkout-destination')
-        if (saved) {
-          try {
-            const destination = JSON.parse(saved)
-            const found = destinations.find((d) => d.id === destination.id)
-            if (found) {
-              setSelectedDestination(found)
-              setSearchTerm(found.name)
-              const zone = loadedDeliveryZones.find((item) => item.id === found.zone_id)
-              const feeValue = found.fee_kes ?? zone?.fee_kes
-              const fee = Number(feeValue)
-              setDeliveryFee(feeValue !== undefined && feeValue !== null && Number.isFinite(fee) && fee >= 0 ? fee : null)
-            }
-          } catch { /* ignore malformed saved destination */ }
-        }
-      })
-      .catch((error: unknown) => {
-        if (active) setCheckoutError(error instanceof Error ? error.message : 'Unable to load delivery locations.')
-      })
-      .finally(() => {
-        if (active) setDeliveryLocationsLoading(false)
-      })
+      } catch {
+        localStorage.removeItem('pazuri-checkout-google-place')
+      }
+    }
     const token = localStorage.getItem('pazuri-loyalty-token') || ''
     setCheckoutLoyaltyToken(token)
     setCheckoutLoyalty(null)
@@ -507,24 +461,6 @@ function StorefrontPage() {
 
     return () => { active = false }
   }, [checkoutOpen])
-
-  useEffect(() => {
-    if (!destinationListOpen) return
-    const handlePointerDown = (event: PointerEvent) => {
-      if (deliveryDropdownRef.current && !deliveryDropdownRef.current.contains(event.target as Node)) {
-        setDestinationListOpen(false)
-      }
-    }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setDestinationListOpen(false)
-    }
-    document.addEventListener('pointerdown', handlePointerDown)
-    document.addEventListener('keydown', handleKeyDown)
-    return () => {
-      document.removeEventListener('pointerdown', handlePointerDown)
-      document.removeEventListener('keydown', handleKeyDown)
-    }
-  }, [destinationListOpen])
 
   useEffect(() => {
     const loadContent = async () => {
@@ -698,7 +634,8 @@ function StorefrontPage() {
   const loyaltyDiscount = pointsToRedeemIsValid ? parsedPointsToRedeem * loyaltyPointValue : 0
   const payableBeforePrepaid = Math.max(0, subtotal + (deliveryFee ?? 0) - loyaltyDiscount)
   const prepaidApplied = usePrepaidBalance && checkoutWalletBalance !== null
-    ? Math.min(checkoutWalletBalance, payableBeforePrepaid)
+    && checkoutWalletBalance >= payableBeforePrepaid
+    ? payableBeforePrepaid
     : 0
   const remainingAfterPrepaid = Math.max(0, payableBeforePrepaid - prepaidApplied)
   const checkoutPhoneMatchesLoyalty = Boolean(
@@ -749,84 +686,39 @@ function StorefrontPage() {
 
   const clearCart = () => setCart([])
 
-  const handleDestinationSearch = (term: string) => {
-    const t = term.toLowerCase().trim()
-    setSelectedDestination(null)
-    setGpsDestination(null)
+  async function calculateGoogleDeliveryFee(place: GooglePlace) {
     setDeliveryFee(null)
-    localStorage.removeItem('pazuri-checkout-destination')
-    if (!t) {
-      setDeliveryDestinations(allDeliveryDestinations)
-      setLocationSuggestions([])
-      setLocationSearchError('')
-      return
-    }
-    setDeliveryDestinations(
-      allDeliveryDestinations.filter((d) =>
-        (d.name || '').toLowerCase().includes(t) ||
-        (d.corridor || '').toLowerCase().includes(t) ||
-        (d.address || '').toLowerCase().includes(t) ||
-        (d.type || '').toLowerCase().includes(t)
-      )
-    )
-    setLocationSearchLoading(true)
-    setLocationSearchError('')
-    publicApi.delivery.search(term, 8)
-      .then(({ suggestions }) => {
-        setLocationSuggestions(Array.isArray(suggestions) ? suggestions : [])
+    setDeliveryRoute(null)
+    try {
+      const result = await publicApi.delivery.calculate({
+        latitude: place.latitude,
+        longitude: place.longitude,
+        destination_name: place.display_name,
+        destination_address: place.address,
       })
-      .catch((error: unknown) => {
-        setLocationSuggestions([])
-        setLocationSearchError(error instanceof Error ? error.message : 'Destination search is temporarily unavailable.')
-      })
-      .finally(() => setLocationSearchLoading(false))
-  }
-
-  const selectDestination = (destination: DeliveryDestination) => {
-    setCheckoutError('')
-    setSelectedDestination(destination)
-    setGpsDestination(null)
-    setDestinationListOpen(false)
-    setSearchTerm(destination.name)
-    const zone = deliveryZones.find((z) => z.id === destination.zone_id)
-    const feeValue = destination.fee_kes ?? zone?.fee_kes
-    const fee = Number(feeValue)
-    setDeliveryFee(feeValue !== undefined && feeValue !== null && Number.isFinite(fee) && fee >= 0 ? fee : null)
-    localStorage.setItem('pazuri-checkout-destination', JSON.stringify({ ...destination, zone }))
-  }
-
-  const selectGpsDestination = (suggestion: {
-    place_id: string
-    display_name: string
-    latitude: number
-    longitude: number
-    address_type: string
-  }) => {
-    setCheckoutError('')
-    setSelectedDestination(null)
-    setGpsDestination({
-      place_id: suggestion.place_id,
-      display_name: suggestion.display_name,
-      address: suggestion.display_name,
-      latitude: suggestion.latitude,
-      longitude: suggestion.longitude,
-    })
-    setSearchTerm(suggestion.display_name)
-    setDestinationListOpen(false)
-    setDeliveryFee(null)
-    publicApi.delivery.calculate({
-      latitude: suggestion.latitude,
-      longitude: suggestion.longitude,
-      destination_name: suggestion.display_name,
-      destination_address: suggestion.display_name,
-    }).then((result) => {
       if (!result.success) throw new Error(result.error || 'This destination is outside the delivery area.')
       setDeliveryFee(Number(result.delivery_fee || 0))
+      setDeliveryRoute({ distance_km: result.distance_km, duration: result.duration || '' })
       setCheckoutError('')
-    }).catch((error: unknown) => {
+    } catch (error: unknown) {
       setDeliveryFee(null)
+      setDeliveryRoute(null)
       setCheckoutError(error instanceof Error ? error.message : 'Unable to calculate the delivery fee.')
-    })
+    }
+  }
+
+  const selectGooglePlace = (place: GooglePlace) => {
+    setCheckoutError('')
+    setGpsDestination(place)
+    setSearchTerm(place.display_name)
+    localStorage.setItem('pazuri-checkout-google-place', JSON.stringify(place))
+    void calculateGoogleDeliveryFee(place)
+  }
+
+  const updateGooglePin = (place: GooglePlace) => {
+    setGpsDestination(place)
+    localStorage.setItem('pazuri-checkout-google-place', JSON.stringify(place))
+    void calculateGoogleDeliveryFee(place)
   }
 
   const handleCheckoutSubmit = async (event: FormEvent<HTMLFormElement>) => {
@@ -843,8 +735,8 @@ function StorefrontPage() {
       setCheckoutError('Enter a valid Kenyan mobile number.')
       return
     }
-    if ((!selectedDestination && !gpsDestination) || !searchTerm.trim()) {
-      setCheckoutError('Choose a recognized apartment, estate or landmark so we can calculate the correct delivery fee.')
+    if (!gpsDestination || !searchTerm.trim()) {
+      setCheckoutError('Choose a Google Maps address so we can calculate the correct delivery fee.')
       return
     }
     if (deliveryFee === null) {
@@ -898,21 +790,14 @@ function StorefrontPage() {
           ...(item.menu_poster_id ? { poster_id: item.menu_poster_id } : { product_id: item.id }),
           quantity: item.quantity,
         })),
-        delivery_area: gpsDestination
-          ? gpsDestination.display_name
-          : deliveryZones.find((z) => z.id === selectedDestination?.zone_id)?.name || selectedDestination?.name || '',
-        delivery_zone: gpsDestination
-          ? ''
-          : deliveryZones.find((z) => z.id === selectedDestination?.zone_id)?.name || '',
-        destination_name: gpsDestination?.display_name || selectedDestination?.name || '',
-        destination_type: gpsDestination ? 'gps' : selectedDestination?.type,
-        destination_address: gpsDestination?.address || selectedDestination?.address,
+        delivery_area: gpsDestination.display_name,
+        delivery_zone: '',
+        destination_name: gpsDestination.display_name,
+        destination_type: 'google_maps_place',
+        destination_address: gpsDestination.address,
         additional_location_details: searchTerm.trim(),
         building_location_details: buildingLocationDetails.trim(),
-        dispatch_hub: gpsDestination
-          ? ''
-          : deliveryZones.find((z) => z.id === selectedDestination?.zone_id)?.dispatch_hub || '',
-        destination_id: gpsDestination ? undefined : selectedDestination?.id,
+        dispatch_hub: '',
         ...(gpsDestination ? {
           latitude: gpsDestination.latitude,
           longitude: gpsDestination.longitude,
@@ -920,8 +805,8 @@ function StorefrontPage() {
         customer: {
           name: customerName,
           phone: normalizedPhone,
-          address: gpsDestination?.address || selectedDestination?.address,
-          location: gpsDestination?.display_name || deliveryZones.find((z) => z.id === selectedDestination?.zone_id)?.name || selectedDestination?.name,
+          address: gpsDestination.address,
+          location: gpsDestination.display_name,
           instructions: searchTerm.trim(),
           building_location_details: buildingLocationDetails.trim(),
         },
@@ -938,13 +823,15 @@ function StorefrontPage() {
       }))
 
       let kopokopoPayment: { payment_id: string; status: string } | null = null
-      if (!usePrepaidBalance) {
-        // Initiate Kopo Kopo STK Push payment. An order must not be presented
-        // as successful when payment initiation failed.
+      // If wallet payment doesn't cover full amount, initiate M-Pesa for remaining
+      const needsMpesaPayment = paymentStatus === 'PARTIALLY_PAID' || !usePrepaidBalance
+      if (needsMpesaPayment) {
+        // Initiate Kopo Kopo STK Push payment for remaining amount (or full amount if no wallet)
+        const remainingAmount = paymentStatus === 'PARTIALLY_PAID' ? remainingAfterPrepaid : order.total
         const kopoResponse = await kopokopoApi.initiate({
           order_id: order.id,
           phone_number: normalizedPhone,
-          amount: Math.round(order.total * 100),
+          amount: Math.round(remainingAmount * 100),
         })
         kopokopoPayment = {
           payment_id: kopoResponse.payment.payment_id,
@@ -1011,7 +898,6 @@ function StorefrontPage() {
         name: '',
         phone: '',
       })
-      setSelectedDestination(null)
       setGpsDestination(null)
       setSearchTerm('')
       setDeliveryFee(null)
@@ -1022,13 +908,13 @@ function StorefrontPage() {
       localStorage.removeItem('pazuri-checkout-building-details')
       setPaymentSuccess({
         show: true,
-        status: usePrepaidBalance ? 'success' : 'pending',
+        status: paymentStatus === 'PAID' ? 'success' : 'pending',
         orderNumber: order.order_number,
         trackingNumber: order.tracking_number,
         items: orderItems,
         total: order.total,
         discount: order.discount,
-        paymentStatus: usePrepaidBalance ? 'PAID' : (kopokopoPayment?.status || paymentStatus),
+        paymentStatus: paymentStatus === 'PAID' ? 'PAID' : (kopokopoPayment?.status || paymentStatus),
         paymentMethod,
         subtotal: order.subtotal,
         deliveryFee: order.delivery_fee,
@@ -1490,84 +1376,31 @@ function StorefrontPage() {
                       <span className="checkout-step-number">02</span>
                       <div><h4>Delivery Location</h4></div>
                     </div>
-                    {deliveryLocationsLoading ? (
-                      <p role="status">Loading delivery areas…</p>
-                    ) : (
+                    <div className="checkout-destination-picker">
+                      <GooglePlacesSearch
+                        label="Delivery address"
+                        value={searchTerm}
+                        onChange={(value) => {
+                          setSearchTerm(value)
+                          if (value !== gpsDestination?.display_name) {
+                            setGpsDestination(null)
+                            setDeliveryRoute(null)
+                            setDeliveryFee(null)
+                            localStorage.removeItem('pazuri-checkout-google-place')
+                          }
+                        }}
+                        onSelect={selectGooglePlace}
+                      />
+                    </div>
+                    {gpsDestination && (
                       <>
-                        <div className="checkout-destination-picker">
-                          <label htmlFor="checkout-landmark-search">Apartment, estate or landmark</label>
-                          <div className="searchable-select" ref={deliveryDropdownRef}>
-                            <input
-                              id="checkout-landmark-search"
-                              type="text"
-                              role="combobox"
-                              aria-autocomplete="list"
-                              aria-expanded={destinationListOpen}
-                              aria-controls="checkout-destination-options"
-                              aria-label="Apartment, Estate or Landmark"
-                              autoComplete="street-address"
-                              required
-                              value={searchTerm}
-                              onChange={(event) => {
-                                const value = event.target.value
-                                const selectedName = selectedDestination?.name.toLowerCase()
-                                setSearchTerm(value)
-                                if (selectedName && value.toLowerCase().includes(selectedName)) {
-                                  setDestinationListOpen(false)
-                                } else {
-                                  setSelectedDestination(null)
-                                  setDeliveryFee(null)
-                                  setDestinationListOpen(true)
-                                  localStorage.removeItem('pazuri-checkout-destination')
-                                  handleDestinationSearch(value)
-                                }
-                              }}
-                              onFocus={() => {
-                                setDeliveryDestinations(allDeliveryDestinations)
-                                setDestinationListOpen(true)
-                              }}
-                              onKeyDown={(event) => {
-                                if (event.key === 'Escape') setDestinationListOpen(false)
-                              }}
-                              placeholder="Enter your apartment, estate or landmark"
-                            />
-                            {destinationListOpen ? <ul className="destination-list" id="checkout-destination-options" role="listbox">
-                              {locationSearchLoading && <li className="empty" role="status">Searching destinations…</li>}
-                              {locationSearchError && <li className="empty" role="alert">{locationSearchError}</li>}
-                              {(deliveryDestinations ?? []).slice(0, 12).map((destination) => {
-                                const isSelected = selectedDestination?.id === destination.id
-                                return (
-                                  <li key={destination.id} className={isSelected ? 'selected' : ''}>
-                                    <button
-                                      type="button"
-                                      role="option"
-                                      aria-selected={isSelected}
-                                      onClick={() => selectDestination(destination)}
-                                    >
-                                      <span className="destination-name">{destination.name}</span>
-                                    </button>
-                                  </li>
-                                )
-                              })}
-                              {locationSuggestions.slice(0, 8).map((suggestion) => (
-                                <li key={suggestion.place_id}>
-                                  <button
-                                    type="button"
-                                    role="option"
-                                    aria-selected={gpsDestination?.place_id === suggestion.place_id}
-                                    onClick={() => selectGpsDestination(suggestion)}
-                                  >
-                                    <span className="destination-name">{suggestion.display_name}</span>
-                                    <small>{suggestion.address_type || 'OpenRoute destination'}</small>
-                                  </button>
-                                </li>
-                              ))}
-                              {!locationSearchLoading && (deliveryDestinations ?? []).length === 0 && locationSuggestions.length === 0 && !locationSearchError && (
-                                <li className="empty">No matching destinations</li>
-                              )}
-                            </ul> : null}
-                          </div>
-                        </div>
+                        <GoogleMapPin place={gpsDestination} onChange={updateGooglePin} />
+                        {deliveryRoute && (
+                          <p className="checkout-route-summary" role="status">
+                            Driving distance: {deliveryRoute.distance_km.toFixed(1)} km
+                            {deliveryRoute.duration ? ` · Estimated drive: ${deliveryRoute.duration}` : ''}
+                          </p>
+                        )}
                       </>
                     )}
                     <div className="checkout-building-details">
@@ -1685,10 +1518,10 @@ function StorefrontPage() {
                     </div>
                     <div className="checkout-summary-lines">
                       <div className="checkout-summary-row"><span>Subtotal</span><strong className="numeric">{formatKsh(subtotal)}</strong></div>
-                      <div className="checkout-summary-row checkout-delivery-fee-row"><span>Delivery Fee</span><strong>{selectedDestination && deliveryFee !== null ? formatKsh(deliveryFee) : 'Enter a recognized location'}</strong></div>
+                      <div className="checkout-summary-row checkout-delivery-fee-row"><span>Delivery Fee</span><strong>{gpsDestination && deliveryFee !== null ? formatKsh(deliveryFee) : 'Select a Google Maps location'}</strong></div>
                       {loyaltyDiscount > 0 && <div className="checkout-summary-row"><span>Rewards discount</span><strong className="numeric">−{formatKsh(loyaltyDiscount)}</strong></div>}
                       {prepaidApplied > 0 && <div className="checkout-summary-row"><span>Prepaid account applied</span><strong className="numeric">−{formatKsh(prepaidApplied)}</strong></div>}
-                      <div className="checkout-summary-row checkout-total-row"><span>Total Amount</span><strong>{selectedDestination && deliveryFee !== null ? formatKsh(payableBeforePrepaid) : 'Enter a recognized location'}</strong></div>
+                      <div className="checkout-summary-row checkout-total-row"><span>Total Amount</span><strong>{gpsDestination && deliveryFee !== null ? formatKsh(payableBeforePrepaid) : 'Select a Google Maps location'}</strong></div>
                       {usePrepaidBalance && <div className="checkout-summary-row"><span>Due after prepaid</span><strong className="numeric">{formatKsh(remainingAfterPrepaid)}</strong></div>}
                     </div>
                     {hasDemoCartItems ? <p className="checkout-error" role="alert">Demo items are for presentation only. Remove them before placing an order.</p> : null}
@@ -4684,6 +4517,8 @@ function DeliveryLocationsSection() {
     zone_id: string
     is_active: boolean
   }>({ open: false, mode: 'add', dest: null, name: '', type: 'apartment', corridor: '', address: '', zone_id: '', is_active: true })
+  const [destLocationQuery, setDestLocationQuery] = useState('')
+  const [destPlace, setDestPlace] = useState<GooglePlace | null>(null)
   const [confirm, setConfirm] = useState({ open: false, kind: '' as 'zone' | 'destination', id: 0, name: '' })
 
   const token = localStorage.getItem('pazuri-admin-token')
@@ -4735,8 +4570,25 @@ function DeliveryLocationsSection() {
     dispatch_hub: zone.dispatch_hub,
     is_active: zone.is_active,
   })
-  const openAddDest = () => setDestForm({ open: true, mode: 'add', dest: null, name: '', type: 'apartment', corridor: '', address: '', zone_id: String(zones[0]?.id || ''), is_active: true })
-  const openEditDest = (dest: DeliveryDestination) => setDestForm({ open: true, mode: 'edit', dest, name: dest.name, type: dest.type, corridor: dest.corridor || '', address: dest.address, zone_id: String(dest.zone_id), is_active: dest.is_active })
+  const openAddDest = () => {
+    setDestPlace(null)
+    setDestLocationQuery('')
+    setDestForm({ open: true, mode: 'add', dest: null, name: '', type: 'apartment', corridor: '', address: '', zone_id: String(zones[0]?.id || ''), is_active: true })
+  }
+  const openEditDest = (dest: DeliveryDestination) => {
+    setDestPlace(dest.latitude !== null && dest.latitude !== undefined && dest.longitude !== null && dest.longitude !== undefined
+      ? {
+          place_id: '',
+          display_name: dest.name,
+          address: dest.address || '',
+          latitude: dest.latitude,
+          longitude: dest.longitude,
+          address_type: dest.type || '',
+        }
+      : null)
+    setDestLocationQuery(dest.address || dest.name)
+    setDestForm({ open: true, mode: 'edit', dest, name: dest.name, type: dest.type, corridor: dest.corridor || '', address: dest.address, zone_id: String(dest.zone_id), is_active: dest.is_active })
+  }
 
   const saveZone = async () => {
     if (!zoneForm.name.trim()) return setError('Zone name is required.')
@@ -4761,11 +4613,23 @@ function DeliveryLocationsSection() {
 
   const saveDest = async () => {
     if (!destForm.name.trim()) return setError('Destination name is required.')
-    const body = { zone_id: Number(destForm.zone_id), name: destForm.name.trim(), type: destForm.type, corridor: destForm.corridor.trim(), address: destForm.address.trim(), is_active: destForm.is_active }
+    if (destForm.mode === 'add' && !destPlace) return setError('Select a location from Google Maps before saving.')
+    const body = {
+      zone_id: Number(destForm.zone_id),
+      name: destForm.name.trim(),
+      type: destForm.type,
+      corridor: destForm.corridor.trim(),
+      address: destPlace?.address || destForm.address.trim(),
+      latitude: destPlace?.latitude ?? destForm.dest?.latitude ?? null,
+      longitude: destPlace?.longitude ?? destForm.dest?.longitude ?? null,
+      is_active: destForm.is_active,
+    }
     const res = destForm.mode === 'add'
       ? await fetch(apiUrl('admin/delivery/destinations'), { method: 'POST', headers: { ...authHeaders, 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
       : await fetch(apiUrl(`admin/delivery/destinations/${destForm.dest!.id}`), { method: 'PUT', headers: { ...authHeaders, 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
     if (!res.ok) return setError('Failed to save destination.')
+    setDestForm({ open: false, mode: 'add', dest: null, name: '', type: 'apartment', corridor: '', address: '', zone_id: String(zones[0]?.id || ''), is_active: true })
+    setDestPlace(null)
     await load()
   }
 
@@ -4781,6 +4645,12 @@ function DeliveryLocationsSection() {
     if (!res.ok) return setError('Failed to delete destination.')
     setConfirm({ open: false, kind: 'destination', id: 0, name: '' })
     await load()
+  }
+
+  const closeDestForm = () => {
+    setDestForm({ open: false, mode: 'add', dest: null, name: '', type: 'apartment', corridor: '', address: '', zone_id: String(zones[0]?.id || ''), is_active: true })
+    setDestPlace(null)
+    setDestLocationQuery('')
   }
 
   if (loading) return <div className="admin-section" role="status">Loading delivery locations…</div>
@@ -4942,9 +4812,27 @@ function DeliveryLocationsSection() {
         </div>
       )}
       {destForm.open && (
-        <div className="modal-backdrop" onClick={() => setDestForm({ open: false, mode: 'add', dest: null, name: '', type: 'apartment', corridor: '', address: '', zone_id: String(zones[0]?.id || ''), is_active: true })}>
+        <div className="modal-backdrop" onClick={closeDestForm}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <h3>{destForm.mode === 'add' ? 'Add Destination' : 'Edit Destination'}</h3>
+            <GooglePlacesSearch
+              label="Find destination on Google Maps"
+              value={destLocationQuery}
+              onChange={(value) => {
+                setDestLocationQuery(value)
+                setDestPlace(null)
+              }}
+              onSelect={(place) => {
+                setDestPlace(place)
+                setDestLocationQuery(place.display_name)
+                setDestForm((current) => ({
+                  ...current,
+                  name: current.name || place.display_name,
+                  address: place.address,
+                }))
+              }}
+            />
+            {destPlace && <GoogleMapPin place={destPlace} onChange={setDestPlace} />}
             <label><span>Destination name</span><input value={destForm.name} onChange={(e) => setDestForm({ ...destForm, name: e.target.value })} /></label>
             <label><span>Type</span><select value={destForm.type} onChange={(e) => setDestForm({ ...destForm, type: e.target.value })}>
               <option>apartment</option><option>estate</option><option>landmark</option><option>commercial_landmark</option><option>mixed_residence</option>
@@ -4956,7 +4844,7 @@ function DeliveryLocationsSection() {
             </select></label>
             <label><span>Status</span><select value={destForm.is_active ? 'active' : 'inactive'} onChange={(e) => setDestForm({ ...destForm, is_active: e.target.value === 'active' })}><option value="active">Active</option><option value="inactive">Inactive</option></select></label>
             <div className="modal-actions">
-              <button type="button" className="btn btn-ghost" onClick={() => setDestForm({ open: false, mode: 'add', dest: null, name: '', type: 'apartment', corridor: '', address: '', zone_id: String(zones[0]?.id || ''), is_active: true })}>Cancel</button>
+              <button type="button" className="btn btn-ghost" onClick={closeDestForm}>Cancel</button>
               <button type="button" className="btn btn-primary" onClick={saveDest}>Save Destination</button>
             </div>
           </div>
@@ -8502,14 +8390,15 @@ function AdminAccountsSection() {
   const [verifying, setVerifying] = useState<Set<number>>(new Set())
   const [rejecting, setRejecting] = useState<Set<number>>(new Set())
 
-  useEffect(() => {
+  const reloadAccounts = useCallback(async () => {
     const token = localStorage.getItem('pazuri-admin-token') || ''
     if (!token) {
       setError('Administrator session is missing.')
       setLoading(false)
       return
     }
-    Promise.allSettled([
+    setLoading(true)
+    await Promise.allSettled([
       adminApi.wallet.listWallets(token, { page: 1, per_page: 100, search }),
       adminApi.wallet.listRecharges(token, { page: 1, per_page: 100, status: status === 'all' ? undefined : status, search }),
     ]).then(([walletResult, rechargeResult]) => {
@@ -8520,6 +8409,10 @@ function AdminAccountsSection() {
     }).finally(() => setLoading(false))
   }, [search, status])
 
+  useEffect(() => {
+    void reloadAccounts()
+  }, [reloadAccounts])
+
   const approved = recharges.filter((item) => item.status === 'verified_and_credited')
   const awaitingVerification = recharges.filter((item) => item.status === 'awaiting_verification')
   const pending = recharges.filter((item) => item.status === 'pending')
@@ -8528,13 +8421,14 @@ function AdminAccountsSection() {
 
   const handleVerify = async (rechargeId: number, amount: number) => {
     const token = localStorage.getItem('pazuri-admin-token') || ''
-    if (!confirm(`Verify and credit KSh ${amount.toLocaleString()} to customer's wallet? This action cannot be undone.`)) return
+    if (!confirm('Confirm the M-Pesa payment was received in your till before approving this recharge.')) return
+    if (!confirm(`Approve and credit KSh ${amount.toLocaleString()} to customer's wallet? This action cannot be undone.`)) return
     setVerifying(prev => new Set([...prev, rechargeId]))
     try {
-      await adminApi.wallet.verifyRecharge(token, rechargeId, 'Verified by administrator')
-      setRecharges(current => current.map(r => r.id === rechargeId ? { ...r, status: 'verified_and_credited' } : r))
+      await adminApi.wallet.verifyRecharge(token, rechargeId, 'Approved by administrator', true)
+      await reloadAccounts()
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Verification failed')
+      setError(err instanceof Error ? err.message : 'Approval failed')
     } finally {
       setVerifying(prev => { const next = new Set(prev); next.delete(rechargeId); return next })
     }
@@ -8547,7 +8441,7 @@ function AdminAccountsSection() {
     setRejecting(prev => new Set([...prev, rechargeId]))
     try {
       await adminApi.wallet.rejectRecharge(token, rechargeId, reason)
-      setRecharges(current => current.map(r => r.id === rechargeId ? { ...r, status: 'rejected' } : r))
+      await reloadAccounts()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Rejection failed')
     } finally {
@@ -8612,55 +8506,57 @@ function AdminAccountsSection() {
             </div>
             <div className="admin-table-wrap">
               <table className="admin-table">
-                <thead>
-                  <tr className="admin-table-header">
-                    <th className="admin-table-th">Reference</th>
-                    <th className="admin-table-th">Customer</th>
-                    <th className="admin-table-th">Phone</th>
-                    <th className="admin-table-th">Amount</th>
-                    <th className="admin-table-th">Method</th>
-                    <th className="admin-table-th">Date</th>
-                    <th className="admin-table-th">Status</th>
-                    <th className="admin-table-th">Actions</th>
-                  </tr>
-                </thead>
+              <thead>
+                <tr className="admin-table-header">
+                  <th className="admin-table-th">Reference</th>
+                  <th className="admin-table-th">Customer</th>
+                  <th className="admin-table-th">Phone Number</th>
+                  <th className="admin-table-th">Amount</th>
+                  <th className="admin-table-th">Method</th>
+                  <th className="admin-table-th">Date</th>
+                  <th className="admin-table-th">Time</th>
+                  <th className="admin-table-th">Status</th>
+                  <th className="admin-table-th">Actions</th>
+                </tr>
+              </thead>
                 <tbody>
-                  {recharges.map((recharge) => (
-                    <tr className="admin-table-row" key={recharge.id}>
-                      <td className="admin-table-cell">{recharge.payment_reference || `RC-${recharge.id}`}</td>
-                      <td className="admin-table-cell">{recharge.customer_name || 'Customer'}</td>
-                      <td className="admin-table-cell">{recharge.phone || '—'}</td>
-                      <td className="admin-table-cell">{formatKsh(recharge.amount)}</td>
-                      <td className="admin-table-cell">{recharge.payment_method || 'M-Pesa'}</td>
-                      <td className="admin-table-cell">{recharge.created_at ? new Date(recharge.created_at).toLocaleString() : '—'}</td>
-                      <td className="admin-table-cell">
-                        <Badge variant={recharge.status === 'verified_and_credited' ? 'success' : recharge.status === 'awaiting_verification' ? 'warning' : recharge.status === 'pending' ? 'primary' : 'error'}>
-                          {recharge.status.replace('_', ' ')}
-                        </Badge>
-                      </td>
-                      <td className="admin-table-cell">
-                        {recharge.status === 'awaiting_verification' && (
-                          <Button
-                            size="sm"
-                            variant="primary"
-                            onClick={() => handleVerify(recharge.id, recharge.amount)}
-                            loading={verifying.has(recharge.id)}
-                          >
-                            Verify & Credit
-                          </Button>
-                        )}
-                        {(recharge.status === 'awaiting_verification' || recharge.status === 'pending') && (
-                          <Button
-                            size="sm"
-                            variant="error"
-                            onClick={() => handleReject(recharge.id)}
-                            loading={rejecting.has(recharge.id)}
-                            style={{ marginLeft: '8px' }}
-                          >
-                            Reject
-                          </Button>
-                        )}
-                      </td>
+                    {recharges.map((recharge) => (
+                      <tr className="admin-table-row" key={recharge.id}>
+                        <td className="admin-table-cell">{recharge.payment_reference || `RC-${recharge.id}`}</td>
+                        <td className="admin-table-cell">{recharge.customer_name || 'Customer'}</td>
+                        <td className="admin-table-cell">{recharge.phone || '—'}</td>
+                        <td className="admin-table-cell">{formatKsh(recharge.amount)}</td>
+                        <td className="admin-table-cell">{recharge.payment_method || 'M-Pesa'}</td>
+                        <td className="admin-table-cell">{recharge.created_at ? new Date(recharge.created_at).toLocaleDateString() : '—'}</td>
+                        <td className="admin-table-cell">{recharge.created_at ? new Date(recharge.created_at).toLocaleTimeString() : '—'}</td>
+                        <td className="admin-table-cell">
+                          <Badge variant={recharge.status === 'verified_and_credited' ? 'success' : recharge.status === 'awaiting_verification' ? 'warning' : recharge.status === 'pending' ? 'primary' : 'error'}>
+                            {recharge.status.replace('_', ' ')}
+                          </Badge>
+                        </td>
+                       <td className="admin-table-cell">
+                         {recharge.status === 'awaiting_verification' && (
+                           <Button
+                             size="sm"
+                             variant="primary"
+                             onClick={() => handleVerify(recharge.id, recharge.amount)}
+                             loading={verifying.has(recharge.id)}
+                           >
+                             APPROVE
+                           </Button>
+                         )}
+                         {(recharge.status === 'awaiting_verification' || recharge.status === 'pending') && (
+                           <Button
+                             size="sm"
+                             variant="error"
+                             onClick={() => handleReject(recharge.id)}
+                             loading={rejecting.has(recharge.id)}
+                             style={{ marginLeft: '8px' }}
+                           >
+                             REJECT
+                           </Button>
+                         )}
+                       </td>
                     </tr>
                   ))}
                   {recharges.length === 0 && (

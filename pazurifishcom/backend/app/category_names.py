@@ -18,12 +18,14 @@ def canonical_category_name(name: str) -> str:
         'fish & craft kitchen',
         'fish and kraft kitchen',
         'fish & kraft kitchen',
+        'cooked fish and craft kitchen',
+        'cooked fish & craft kitchen',
         'cooked fish and kraft kitchen',
         'cooked fish & kraft kitchen',
         'kitchen',
     }:
         return FISH_AND_CRAFT_KITCHEN
-    if normalized in {'combos', 'combos and snacks', 'combos & snacks'}:
+    if normalized in {'combos', 'combos and snacks', 'combos & snacks', 'combos snacks'}:
         return COMBOS_AND_SNACKS
     if normalized in {'others', 'other', 'drinks', 'miscellaneous', 'accessories', 'merchandise'}:
         return 'Others'

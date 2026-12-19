@@ -45,7 +45,7 @@ export default function SalesByCategoryDonut({ timeframe, onTimeframeChange, cat
 
       <div className="analytics-donut-layout">
         <div className="analytics-donut-visual">
-          <svg viewBox="0 0 200 200" className="analytics-donut-chart" aria-label="Sales by category donut chart">
+           <svg viewBox="0 0 200 200" className="analytics-donut-chart" aria-label="Sales by category donut chart">
             <circle cx="100" cy="100" r={radius} fill="none" stroke="#f0f2f6" strokeWidth="22" />
             {categories.map((category, index) => {
               const segment = circumference * category.percentage / 100
@@ -83,7 +83,7 @@ export default function SalesByCategoryDonut({ timeframe, onTimeframeChange, cat
             })}
           </svg>
           <div className="analytics-donut-center" aria-live="polite">
-            <strong>{activeCategory?.revenue ?? '$84.3K'}</strong>
+            <strong>{activeCategory?.revenue ?? 'KSh 0'}</strong>
             <span>{activeCategory?.name ?? 'Total Sales'}</span>
           </div>
         </div>

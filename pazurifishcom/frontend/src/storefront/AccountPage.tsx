@@ -32,6 +32,7 @@ export default function AccountPage() {
   const [customer, setCustomer] = useState<any>(null)
   const [loyaltyAccount, setLoyaltyAccount] = useState<LoyaltyAccount | null>(null)
   const [wallet, setWallet] = useState<WalletAccount | null>(null)
+  const [pendingRecharge, setPendingRecharge] = useState(0)
   const [transactions, setTransactions] = useState<WalletTransaction[]>([])
   const [orders, setOrders] = useState<Order[]>([])
   const [loading, setLoading] = useState(false)
@@ -57,6 +58,7 @@ export default function AccountPage() {
     if (walletResult.status === 'fulfilled') {
       setWallet(walletResult.value.wallet)
       setTransactions(walletResult.value.transactions || [])
+      setPendingRecharge(Number(walletResult.value.pending_recharge ?? walletResult.value.totals?.pending_recharge ?? 0))
     }
     if (ordersResult.status === 'fulfilled') {
       setOrders((ordersResult.value.orders || []).slice(0, 3))
@@ -95,6 +97,7 @@ export default function AccountPage() {
     setCustomer(null)
     setLoyaltyAccount(null)
     setWallet(null)
+    setPendingRecharge(0)
     setTransactions([])
     setOrders([])
   }
@@ -274,6 +277,12 @@ export default function AccountPage() {
               </button>
             </div>
             <p className="account-wallet-helper">Use your wallet balance to pay for eligible orders at checkout.</p>
+            {pendingRecharge > 0 && (
+              <p className="account-wallet-pending" role="status">
+                Pending recharge: <strong>{formatKsh(pendingRecharge)}</strong>
+                <span> Not available for spending until approved.</span>
+              </p>
+            )}
             <div className="account-wallet-stats">
               <span>Deposited <strong>{formatKsh(wallet?.total_deposited || 0)}</strong></span>
               <span>Spent <strong>{formatKsh(wallet?.total_spent || 0)}</strong></span>

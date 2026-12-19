@@ -1,7 +1,7 @@
 import type { ImgHTMLAttributes } from 'react'
 import { publicApi, authApi, customerApi, walletApi, loyaltyApi, adminApi, apiUrl, clearApiCache, type ApiError } from '../lib/api'
 
-export type Category = 'All Products' | 'Raw Fish Butchery' | 'Fish & Craft Kitchen' | 'Combos' | 'Others'
+export type Category = 'All Products' | 'Raw Fish Butchery' | 'Cooked Fish & Kraft Kitchen' | 'Combos & Snacks' | 'Others'
 
 export type HomepageCategory = {
   id: number
@@ -47,7 +47,8 @@ export const normalizeCartItems = (value: unknown): CartItem[] => {
   value.forEach((entry) => {
     if (!entry || typeof entry !== 'object') return
     const item = entry as CartItem
-    if (!Number.isInteger(item.id) || item.id <= 0) return
+    const isMenuPoster = Number.isInteger(item.menu_poster_id) && Number(item.menu_poster_id) > 0
+    if (!Number.isInteger(item.id) || (item.id <= 0 && !isMenuPoster)) return
     const quantity = Math.max(1, Math.floor(Number(item.quantity) || 1))
     const existing = normalized.get(item.id)
     if (existing) {
@@ -216,12 +217,17 @@ export type WalletAccount = {
 
 export type WalletTransaction = {
   id: number
+  transaction_id?: number
   account_id: number
   transaction_type: string
+  transaction_type_display?: string
   amount: number
+  balance_before?: number | null
   balance_after: number
   reference_type?: string
   reference_id?: string
+  order_id?: number | null
+  payment_method?: string | null
   description: string
   status: string
   admin_id?: number
@@ -334,12 +340,23 @@ export type Order = {
 // Category name mapping from legacy names to approved categories
 export const CATEGORY_NAME_MAP: Record<string, string> = {
   'fish butchery': 'Raw Fish Butchery',
-  'fish and crustaceans': 'Fish and Kitchen',
-  'fish & crustaceans': 'Fish and Kitchen',
-  'fish & craft': 'Fish and Kitchen',
-  'fish & craft kitchen': 'Kitchen',
-  'fish and craft': 'Fish and Kitchen',
-  'kitchen': 'Kitchen',
+  'fish butcheries': 'Raw Fish Butchery',
+  'raw fish': 'Raw Fish Butchery',
+  'raw fish butchery': 'Raw Fish Butchery',
+  'fish and craft': 'Cooked Fish & Kraft Kitchen',
+  'fish & craft': 'Cooked Fish & Kraft Kitchen',
+  'fish and craft kitchen': 'Cooked Fish & Kraft Kitchen',
+  'fish & craft kitchen': 'Cooked Fish & Kraft Kitchen',
+  'fish and kraft kitchen': 'Cooked Fish & Kraft Kitchen',
+  'fish & kraft kitchen': 'Cooked Fish & Kraft Kitchen',
+  'cooked fish and craft kitchen': 'Cooked Fish & Kraft Kitchen',
+  'cooked fish & craft kitchen': 'Cooked Fish & Kraft Kitchen',
+  'cooked fish and kraft kitchen': 'Cooked Fish & Kraft Kitchen',
+  'cooked fish & kraft kitchen': 'Cooked Fish & Kraft Kitchen',
+  'kitchen': 'Cooked Fish & Kraft Kitchen',
+  'combos': 'Combos & Snacks',
+  'combos and snacks': 'Combos & Snacks',
+  'combos & snacks': 'Combos & Snacks',
   'drinks': 'Others',
   'other': 'Others',
   'miscellaneous': 'Others',
@@ -349,9 +366,8 @@ export const CATEGORY_NAME_MAP: Record<string, string> = {
 
 export const APPROVED_PRODUCT_CATEGORIES = [
   'Raw Fish Butchery',
-  'Fish and Kitchen',
-  'Kitchen',
-  'Combos',
+  'Cooked Fish & Kraft Kitchen',
+  'Combos & Snacks',
   'Others',
 ]
 
@@ -362,32 +378,31 @@ export const normalizeCategoryName = (name: string): string => {
 
 export const DEFAULT_SHOP_CATEGORIES: HomepageCategory[] = [
   { id: -1, name: 'Raw Fish Butchery', image_url: '/images/products/fish-cuts.jpg', display_order: 0, is_active: true, show_on_homepage: true },
-  { id: -2, name: 'Fish and Kitchen', image_url: '/images/products/fresh-fish.jpg', display_order: 1, is_active: true, show_on_homepage: true },
-  { id: -3, name: 'Kitchen', image_url: '/images/products/fish-and-chips.jpg', display_order: 2, is_active: true, show_on_homepage: true },
-  { id: -4, name: 'Combos', image_url: '/images/products/family-combo.jpg', display_order: 3, is_active: true, show_on_homepage: true },
-  { id: -5, name: 'Others', image_url: '/images/products/fresh-drink.jpg', display_order: 4, is_active: true, show_on_homepage: true },
+  { id: -2, name: 'Cooked Fish & Kraft Kitchen', image_url: '/images/products/fish-and-chips.jpg', display_order: 1, is_active: true, show_on_homepage: true },
+  { id: -3, name: 'Combos & Snacks', image_url: '/images/products/family-combo.jpg', display_order: 2, is_active: true, show_on_homepage: true },
+  { id: -4, name: 'Others', image_url: '/images/products/fresh-drink.jpg', display_order: 3, is_active: true, show_on_homepage: true },
 ]
 
 export const categorySlugFor = (name: string) =>
   name.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
 
 export const getShopCategories = (categories: HomepageCategory[], includeHidden = false) => {
-  // Normalize category names from backend
-  const normalizedCategories = categories.map(cat => ({
-    ...cat,
-    name: normalizeCategoryName(cat.name)
-  }))
-  const activeCategories = normalizedCategories.filter((category) => category.is_active !== false)
-  const defaultCategories = DEFAULT_SHOP_CATEGORIES.map((fallback) => {
-    const category = activeCategories.find((item) => item.name.toLowerCase() === fallback.name.toLowerCase())
-    return category ? { ...fallback, ...category, image_url: category.image_url || fallback.image_url } : fallback
-  })
-  const additionalCategories = activeCategories.filter((category) =>
-    (includeHidden || category.show_on_homepage !== false)
-    && !DEFAULT_SHOP_CATEGORIES.some((fallback) => fallback.name.toLowerCase() === category.name.toLowerCase()),
+  const categoriesByName = new Map<string, HomepageCategory>()
+  for (const category of categories) {
+    if (category.is_active === false || (!includeHidden && category.show_on_homepage === false)) continue
+    const name = normalizeCategoryName(category.name)
+    if (categoriesByName.has(name.toLowerCase())) continue
+    const fallback = DEFAULT_SHOP_CATEGORIES.find((item) => item.name.toLowerCase() === name.toLowerCase())
+    categoriesByName.set(name.toLowerCase(), {
+      ...fallback,
+      ...category,
+      name,
+      image_url: category.image_url || fallback?.image_url || '',
+    })
+  }
+  return [...categoriesByName.values()].sort((first, second) =>
+    first.display_order - second.display_order || first.id - second.id,
   )
-
-  return [...defaultCategories, ...additionalCategories]
 }
 
 export const formatInteger = (value: number | string) =>
@@ -413,6 +428,11 @@ const knownLocalImages: Record<string, string> = {
   'photo-1535399831218-d5bd36d1a6b3': '/images/products/nile-perch.jpg',
 }
 
+const legacyLocalImages: Record<string, string> = {
+  '/images/menu/fish-chips.jpg': '/images/products/fish-and-chips.jpg',
+  '/images/menu/fillet-chips.jpg': '/images/products/fish-cuts.jpg',
+}
+
 const imageDimensions: Record<string, { width: number; height: number }> = {
   '/images/hero-seafood.png': { width: 1000, height: 667 },
   '/images/products/family-combo.jpg': { width: 1000, height: 1500 },
@@ -428,6 +448,7 @@ export const FALLBACK_PRODUCT_IMAGE = '/images/products/fresh-fish.jpg'
 
 export const localImage = (source?: string, fallback = FALLBACK_PRODUCT_IMAGE) => {
   if (!source) return fallback
+  if (legacyLocalImages[source]) return legacyLocalImages[source]
   const photoId = source.match(/photo-[\w-]+/)?.[0]
   return photoId && knownLocalImages[photoId] ? knownLocalImages[photoId] : source
 }

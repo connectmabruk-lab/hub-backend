@@ -38,7 +38,7 @@ export const DEMO_OFFERS: DemoOffer[] = [
     discount_type: 'percentage',
     discount_value: 11,
     image_url: '/images/products/fresh-fish.jpg',
-    product: demoProduct(-1101, 'Grilled Salmon Plate', 'Kitchen', 'Grilled salmon served with fresh vegetables.', 1290, 'per serving', '/images/products/fresh-fish.jpg'),
+    product: demoProduct(-1101, 'Grilled Salmon Plate', 'Cooked Fish & Kraft Kitchen', 'Grilled salmon served with fresh vegetables.', 1290, 'per serving', '/images/products/fresh-fish.jpg'),
     demo_only: true,
   },
   {
@@ -51,7 +51,7 @@ export const DEMO_OFFERS: DemoOffer[] = [
     discount_type: 'percentage',
     discount_value: 14,
     image_url: '/images/products/fish-and-chips.jpg',
-    product: demoProduct(-1102, 'Fish and Chips', 'Kitchen', 'Battered fish served with golden chips.', 820, 'per serving', '/images/products/fish-and-chips.jpg'),
+    product: demoProduct(-1102, 'Fish and Chips', 'Cooked Fish & Kraft Kitchen', 'Battered fish served with golden chips.', 820, 'per serving', '/images/products/fish-and-chips.jpg'),
     demo_only: true,
   },
   {
@@ -64,14 +64,14 @@ export const DEMO_OFFERS: DemoOffer[] = [
     discount_type: 'percentage',
     discount_value: 14,
     image_url: '/images/products/fish-cuts.jpg',
-    product: demoProduct(-1103, 'Whole Fish Pair', 'Fish Butchery', 'Two fresh whole fish, shown as a presentation example.', 1550, 'per pair', '/images/products/fish-cuts.jpg'),
+    product: demoProduct(-1103, 'Whole Fish Pair', 'Raw Fish Butchery', 'Two fresh whole fish, shown as a presentation example.', 1550, 'per pair', '/images/products/fish-cuts.jpg'),
     demo_only: true,
   },
 ]
 
 export const DEMO_FEATURED_PRODUCTS: Product[] = [
-  demoProduct(-1201, 'Seafood Dinner', 'Kitchen', 'A seafood dinner shown as a presentation example.', 1450, 'per serving', '/images/products/family-combo.jpg'),
-  demoProduct(-1202, 'Nile Perch Fillet', 'Fish Butchery', 'Fresh Nile perch fillets, shown as a presentation example.', 1250, 'per kg', '/images/products/nile-perch.jpg'),
-  demoProduct(-1203, 'Fresh Juice', 'Drinks', 'A refreshing drink shown as a presentation example.', 250, 'per bottle', '/images/products/fresh-drink.jpg'),
-  demoProduct(-1204, 'Seafood Combo', 'Combos', 'A seafood combo shown as a presentation example.', 2200, 'per combo', '/images/hero-seafood.png'),
+  demoProduct(-1201, 'Seafood Dinner', 'Cooked Fish & Kraft Kitchen', 'A seafood dinner shown as a presentation example.', 1450, 'per serving', '/images/products/family-combo.jpg'),
+  demoProduct(-1202, 'Nile Perch Fillet', 'Raw Fish Butchery', 'Fresh Nile perch fillets, shown as a presentation example.', 1250, 'per kg', '/images/products/nile-perch.jpg'),
+  demoProduct(-1203, 'Fresh Juice', 'Others', 'A refreshing drink shown as a presentation example.', 250, 'per bottle', '/images/products/fresh-drink.jpg'),
+  demoProduct(-1204, 'Seafood Combo', 'Combos & Snacks', 'A seafood combo shown as a presentation example.', 2200, 'per combo', '/images/hero-seafood.png'),
 ]

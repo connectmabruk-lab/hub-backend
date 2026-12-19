@@ -145,6 +145,13 @@ export default function WalletRechargeSheet({
                 </button>
               ))}
             </div>
+            {isValidAmount && (
+              <div className="wallet-pending-preview" role="status">
+                <span>Pending recharge</span>
+                <strong>{formatAmount(amount)}</strong>
+                <small>This amount is not spendable until payment is confirmed and approved.</small>
+              </div>
+            )}
 
             <p className="wallet-method-label">Payment method</p>
             <div className="wallet-mpesa-method" aria-label="M-Pesa Express selected">

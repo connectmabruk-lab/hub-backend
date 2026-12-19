@@ -40,15 +40,18 @@ const addLiveTilapiaProductToBasket = async (user: ReturnType<typeof userEvent.s
   const chosenButton = addButtons[0]
   if (!(chosenButton instanceof HTMLElement)) throw new Error('Expected a product or promotion add-to-cart button.')
   await user.click(chosenButton)
+  const openCartButton = screen.queryByRole('button', { name: /open shopping (?:cart|basket)/i })
+  if (openCartButton) await user.click(openCartButton)
 }
 
 const chooseCheckoutDestination = async (
   user: ReturnType<typeof userEvent.setup>,
   buildingDetails = '',
 ) => {
-  const destinationInput = await screen.findByRole('combobox', { name: 'Apartment, Estate or Landmark' })
-  await user.click(destinationInput)
-  await user.click(await screen.findByRole('option', { name: 'Langata Apartments' }))
+  const destinationInput = screen.getByRole('searchbox', { name: 'Delivery address' })
+  await user.type(destinationInput, 'Langata')
+  await user.click(await screen.findByRole('option', { name: /Langata/i }))
+  await screen.findByText(/Driving distance:/)
   if (buildingDetails) {
     await user.type(screen.getByLabelText('Building / Apartment / House / Location Details'), buildingDetails)
   }
@@ -150,6 +153,34 @@ describe('Pazuri Fish storefront', () => {
       const url = String(input)
       if (url.includes('/api/delivery/zones')) return createMockResponse({ zones: [langataZone] })
       if (url.includes('/api/delivery/destinations')) return createMockResponse({ destinations: langataDestinations })
+      if (url.includes('/api/delivery/search')) return createMockResponse({ suggestions: [{
+        place_id: 'google-langata',
+        display_name: 'Langata Apartments, Nairobi, Kenya',
+        latitude: -1.32,
+        longitude: 36.78,
+        address_type: 'apartment',
+        importance: 0,
+      }] })
+      if (url.includes('/api/delivery/location/')) return createMockResponse({
+        place_id: url.split('/').pop() || 'google-langata',
+        display_name: 'Langata Apartments, Nairobi, Kenya',
+        address: 'Langata, Nairobi, Kenya',
+        latitude: -1.32,
+        longitude: 36.78,
+        address_type: 'apartment',
+        importance: 0,
+      })
+      if (url.includes('/api/delivery/calculate')) return createMockResponse({
+        success: true,
+        distance_km: 8.5,
+        distance_miles: 5.3,
+        zone_number: 3,
+        delivery_fee: 100,
+        currency: 'KES',
+        within_max_radius: true,
+        shop_coordinates: { latitude: -1.3, longitude: 36.8, address: 'Pazuri Fish' },
+        duration: '20 mins',
+      })
       if (url.includes('/payments/kopokopo/initiate')) {
         return createMockResponse({ payment: { payment_id: 'PAY-TEST-1', status: 'PENDING' } })
       }
@@ -1913,8 +1944,8 @@ it('opens loyalty registration and submits a four-digit PIN', async () => {
       phone: '+254712345678',
     }))
     expect(orderRequest?.customer).not.toHaveProperty('email')
-    expect(orderRequest?.additional_location_details).toBe('Langata Apartments')
-    expect(orderRequest?.destination_id).toBe(1)
+    expect(orderRequest?.additional_location_details).toBe('Langata Apartments, Nairobi, Kenya')
+    expect(orderRequest?.destination_type).toBe('google_maps_place')
     expect(orderRequest?.building_location_details).toBe('Deliver to the side entrance')
   })
 
@@ -2135,7 +2166,7 @@ it('opens loyalty registration and submits a four-digit PIN', async () => {
     )
     expect(JSON.parse(String(createOrderRequest?.[1]?.body))).toEqual(expect.objectContaining({
       customer: expect.objectContaining({ name: 'Alex Customer' }),
-      additional_location_details: 'Langata Apartments',
+      additional_location_details: 'Langata Apartments, Nairobi, Kenya',
       building_location_details: 'Apartment 3B',
     }))
   }, 20000)
