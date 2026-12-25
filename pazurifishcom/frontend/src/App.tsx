@@ -90,7 +90,6 @@ import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useNavigate,
 import './App.css'
 import './admin-dashboard-new.css'
 import PazuriBrand from './components/PazuriBrand/PazuriBrand.jsx'
-import AnalyticsDashboardPage from './admin/analytics/AnalyticsDashboardPage'
 import {
   Button,
   Input,
@@ -175,6 +174,7 @@ const LazyCartPage = lazy(() => import('./storefront/CartPage'))
 const LazyAccountPage = lazy(() => import('./storefront/AccountPage'))
 const LazyMenuDashboardPage = lazy(() => import('./storefront/MenuDashboardPage'))
 const LazyMenuStudioAdminPage = lazy(() => import('./storefront/MenuStudioAdminPage'))
+const LazyAnalyticsDashboardPage = lazy(() => import('./admin/analytics/AnalyticsDashboardPage'))
 // Uploads an administrator-selected image file to Cloudinary via the backend
 // and returns the secure image URL. Usable from any dashboard section.
 async function uploadAdminImage(file: File, imageType: string = 'default'): Promise<string> {
@@ -309,6 +309,19 @@ function StorefrontPage() {
     setProductsError(false)
     setProductsRetryCount((c) => c + 1)
   }
+
+  useEffect(() => {
+    let lastVisibleAt = 0
+    const handleVisible = () => {
+      const now = Date.now()
+      if (now - lastVisibleAt < 1500) return
+      lastVisibleAt = now
+      setProductsRetryCount((count) => count + 1)
+      setOffersRetryCount((count) => count + 1)
+    }
+    window.addEventListener('pazuri-app-visible', handleVisible)
+    return () => window.removeEventListener('pazuri-app-visible', handleVisible)
+  }, [])
 
   const [menuOpen, setMenuOpen] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
@@ -8623,6 +8636,31 @@ class RouteErrorBoundary extends Component<{ children: ReactNode }, { hasError: 
 }
 
 function AppRoot() {
+  useEffect(() => {
+    let lastForegroundAt = 0
+    const restoreForeground = () => {
+      if (document.visibilityState === 'hidden') return
+      const now = Date.now()
+      if (now - lastForegroundAt < 1000) return
+      lastForegroundAt = now
+      clearApiCache()
+      window.dispatchEvent(new Event('pazuri-app-visible'))
+    }
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') restoreForeground()
+    }
+    document.addEventListener('visibilitychange', handleVisibility)
+    window.addEventListener('pageshow', restoreForeground)
+    window.addEventListener('focus', restoreForeground)
+    window.addEventListener('online', restoreForeground)
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility)
+      window.removeEventListener('pageshow', restoreForeground)
+      window.removeEventListener('focus', restoreForeground)
+      window.removeEventListener('online', restoreForeground)
+    }
+  }, [])
+
   return (
     <RouteErrorBoundary>
       <BrowserRouter>
@@ -9019,7 +9057,11 @@ function LegacyAnalyticsSection() {
 }
 
 function AnalyticsSection() {
-  return <AnalyticsDashboardPage />
+  return (
+    <Suspense fallback={<LoadingState message="Loading analytics…" />}>
+      <LazyAnalyticsDashboardPage />
+    </Suspense>
+  )
 }
 
 function AdminAccountsSection() {

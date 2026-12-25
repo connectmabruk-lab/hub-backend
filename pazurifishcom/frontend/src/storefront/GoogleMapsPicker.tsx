@@ -54,12 +54,26 @@ const loadGoogleMaps = (key: string) => {
     })
     script.src = `https://maps.googleapis.com/maps/api/js?${params.toString()}`
     script.async = true
-    script.onload = () => resolve()
+    script.onload = () => {
+      if (window.google?.maps) {
+        resolve()
+      } else {
+        window.pazuriGoogleMapsLoading = undefined
+        script.remove()
+        reject(new Error('Google Maps loaded but the Maps API was not available.'))
+      }
+    }
     script.onerror = () => {
       window.pazuriGoogleMapsLoading = undefined
       reject(new Error('Google Maps could not be loaded. Check the restricted browser key and Maps JavaScript API settings.'))
     }
     document.head.appendChild(script)
+    window.setTimeout(() => {
+      if (window.pazuriGoogleMapsLoading && !window.google?.maps) {
+        window.pazuriGoogleMapsLoading = undefined
+        reject(new Error('Google Maps timed out. Check your connection and try again.'))
+      }
+    }, 15000)
   })
   return window.pazuriGoogleMapsLoading
 }
@@ -160,6 +174,24 @@ export function GoogleMapPin({ place, onChange }: GoogleMapPinProps) {
   const lastPinRef = useRef<{ lat: number; lng: number } | null>(null)
   const [mapError, setMapError] = useState('')
   const browserKey = import.meta.env.VITE_GOOGLE_MAPS_BROWSER_API_KEY?.trim() || ''
+
+  useEffect(() => {
+    const handleVisible = () => {
+      if (!mapRef.current || !markerRef.current || !place) return
+      const center = { lat: place.latitude, lng: place.longitude }
+      mapRef.current.setCenter(center)
+      markerRef.current.setPosition(center)
+      lastPinRef.current = center
+    }
+    document.addEventListener('visibilitychange', handleVisible)
+    window.addEventListener('pageshow', handleVisible)
+    window.addEventListener('focus', handleVisible)
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisible)
+      window.removeEventListener('pageshow', handleVisible)
+      window.removeEventListener('focus', handleVisible)
+    }
+  }, [place])
 
   useEffect(() => {
     if (!place) return

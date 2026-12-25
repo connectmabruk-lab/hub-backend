@@ -580,6 +580,18 @@ const optimizeStorefrontImage = (source: string) => {
   return source.replace('/upload/', '/upload/f_auto,q_auto,w_auto:100:1600/')
 }
 
+const cloudinarySrcSet = (source: string) => {
+  if (!source.includes('res.cloudinary.com') || !source.includes('/upload/')) return undefined
+  const widths = [320, 480, 640, 800, 960]
+  const base = source.replace('/upload/', '/upload/')
+  return widths.map((width) => {
+    const transformed = base.includes('/upload/f_auto')
+      ? base.replace(/(\/upload\/[^/]*\/)/, `$1f_auto,q_auto,w_${width}/`)
+      : base.replace('/upload/', `/upload/f_auto,q_auto,w_${width},dpr_auto/`)
+    return `${transformed} ${width}w`
+  }).join(', ')
+}
+
 type StorefrontImageProps = Omit<ImgHTMLAttributes<HTMLImageElement>, 'src' | 'srcSet' | 'sizes'> & {
   source?: string
   fallback?: string
@@ -600,6 +612,12 @@ export function StorefrontImage({
   ...imageProps
 }: StorefrontImageProps) {
   const imageRef = useRef<HTMLImageElement>(null)
+  const connection = typeof navigator !== 'undefined'
+    ? (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection
+    : undefined
+  const isLowBandwidth = Boolean(connection?.saveData || connection?.effectiveType?.includes('2g'))
+  const resolvedLoading = isLowBandwidth && loading === 'eager' ? 'lazy' : loading
+  const dimensions = imageDimensions[localImage(source, fallback)] || imageDimensions[source || '']
   const [image, setImage] = useState(
     () => optimizeStorefrontImage(localImage(source, fallback)),
   )
@@ -618,6 +636,7 @@ export function StorefrontImage({
     return (
       sourceSetMap[image]
       || sourceSetMap[source || '']
+      || cloudinarySrcSet(image)
       || (mainImage
         ? '/images/products/fresh-fish-640.webp 640w, /images/products/fresh-fish-1000.webp 1000w'
         : undefined)
@@ -636,10 +655,12 @@ export function StorefrontImage({
       {...imageProps}
       ref={imageRef}
       className={className}
+      width={imageProps.width ?? dimensions?.width}
+      height={imageProps.height ?? dimensions?.height}
       src={image}
       srcSet={responsiveSourceSet}
       sizes={sizes}
-      loading={loading}
+      loading={resolvedLoading}
       decoding={decoding}
       onError={(event) => {
         onError?.(event)

@@ -35,7 +35,59 @@
     <title>Pazuri Fish</title>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div id="pazuri-startup" role="status" aria-label="Loading Pazuri Fish">
+        <div class="pazuri-startup-brand">
+          <span class="pazuri-startup-mark">P</span>
+          <strong>Pazuri Fish</strong>
+        </div>
+        <div class="pazuri-startup-line" aria-hidden="true"></div>
+      </div>
+    </div>
+    <style>
+      #pazuri-startup {
+        min-height: 100dvh;
+        display: grid;
+        place-content: center;
+        gap: 18px;
+        background: #fff;
+        color: #183a68;
+        font-family: Poppins, system-ui, -apple-system, sans-serif;
+        text-align: center;
+      }
+      .pazuri-startup-brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        font-size: 20px;
+      }
+      .pazuri-startup-mark {
+        width: 42px;
+        height: 42px;
+        display: grid;
+        place-items: center;
+        border-radius: 50%;
+        background: #f28a18;
+        color: #fff;
+        font-weight: 800;
+        font-size: 24px;
+      }
+      .pazuri-startup-line {
+        width: 180px;
+        height: 3px;
+        border-radius: 999px;
+        background: linear-gradient(90deg, #183a68 45%, #f28a18 45%);
+        background-size: 200% 100%;
+        animation: pazuri-startup 1.2s ease-in-out infinite;
+      }
+      @keyframes pazuri-startup {
+        from { background-position: 100% 0; }
+        to { background-position: -100% 0; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .pazuri-startup-line { animation: none; }
+      }
+    </style>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -6,7 +6,12 @@ const API_BASE_URL = (
   || ''
 ).replace(/\/+$/, '')
 
-const resourceCache = new Map<string, { expiresAt: number; request: Promise<unknown>; etag?: string }>()
+const resourceCache = new Map<string, {
+  expiresAt: number
+  request: Promise<unknown>
+  etag?: string
+  data?: unknown
+}>()
 const RESOURCE_CACHE_MS = 30_000
 
 function buildUrl(path: string): string {
@@ -193,12 +198,9 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
         // Handle 304 Not Modified - return cached data
         if (response.status === 304 && cacheableGet) {
           const cached = resourceCache.get(url)
-          if (cached) {
-            // Extend cache expiry
+          if (cached?.data !== undefined) {
             cached.expiresAt = Date.now() + RESOURCE_CACHE_MS
-            // Return a promise that resolves with the cached data
-            // We need to re-fetch from cache storage or return the cached response
-            // For now, we'll just re-fetch without cache to get the data
+            return cached.data as T
           }
         }
 
@@ -229,12 +231,19 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
           const cached = resourceCache.get(url)
           if (cached) {
             cached.etag = etag || undefined
+            cached.data = data
           }
         }
         
         return data
       } catch (error) {
         lastError = error instanceof Error ? error : new Error('Unknown error')
+        if (cacheableGet) {
+          const stale = resourceCache.get(url)
+          if (stale?.data !== undefined) {
+            return stale.data as T
+          }
+        }
         if (shouldRetry && attempt < maxRetries) {
           await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)))
         } else {

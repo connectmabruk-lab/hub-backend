@@ -1,5 +1,6 @@
 import os
 import json
+import gzip
 from datetime import datetime, timedelta
 
 from flask import Flask, jsonify, request
@@ -801,12 +802,12 @@ def create_app():
         # Content Security Policy (adjust as needed for your frontend)
         csp = (
             "default-src 'self'; "
-            "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://challenges.cloudflare.com; "
+            "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://challenges.cloudflare.com https://maps.googleapis.com https://maps.gstatic.com; "
             "style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data: https:; "
             "font-src 'self' data:; "
-            "connect-src 'self' https://pazurifish-backend.onrender.com https://api.cloudinary.com; "
-            "frame-src 'self' https://challenges.cloudflare.com; "
+            "connect-src 'self' https://pazurifish-backend.onrender.com https://api.cloudinary.com https://maps.googleapis.com; "
+            "frame-src 'self' https://challenges.cloudflare.com https://maps.google.com https://www.google.com; "
             "frame-ancestors 'none'; "
             "base-uri 'self'; "
             "form-action 'self'"
@@ -828,6 +829,30 @@ def create_app():
             elif request.path.startswith('/api/blog'):
                 response.headers['Cache-Control'] = 'public, max-age=60'
                 response.headers['Pragma'] = 'cache'
+
+        # Compress JSON and text responses when the client explicitly supports gzip.
+        # This is especially useful for catalogue payloads on mobile connections.
+        if (
+            request.method == 'GET'
+            and response.status_code < 300
+            and response.status_code != 204
+            and 'gzip' not in response.headers.get('Content-Encoding', '')
+            and 'gzip' in request.headers.get('Accept-Encoding', '').lower()
+        ):
+            mimetype = response.mimetype or ''
+            if mimetype.startswith('application/json') or mimetype.startswith('text/'):
+                payload = response.get_data()
+                if payload and len(payload) >= 1024:
+                    compressed = gzip.compress(payload, compresslevel=6)
+                    if len(compressed) < len(payload):
+                        response.set_data(compressed)
+                        response.headers['Content-Encoding'] = 'gzip'
+                        response.headers['Content-Length'] = str(len(compressed))
+                        response.headers['Vary'] = (
+                            f"{response.headers.get('Vary', '')}, Accept-Encoding"
+                            if response.headers.get('Vary')
+                            else 'Accept-Encoding'
+                        )
 
         return response
 

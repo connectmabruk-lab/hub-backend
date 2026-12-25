@@ -136,6 +136,18 @@ export default function CategoryShopPage() {
   }, [resolvedCategorySlug, retryCount])
 
   useEffect(() => {
+    let lastVisibleAt = 0
+    const handleVisible = () => {
+      const now = Date.now()
+      if (now - lastVisibleAt < 1500) return
+      lastVisibleAt = now
+      setRetryCount((count) => count + 1)
+    }
+    window.addEventListener('pazuri-app-visible', handleVisible)
+    return () => window.removeEventListener('pazuri-app-visible', handleVisible)
+  }, [])
+
+  useEffect(() => {
     writeCartItems(cart)
   }, [cart])
 
