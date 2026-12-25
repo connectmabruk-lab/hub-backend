@@ -40,7 +40,7 @@ export default function TopSellingProductsCard({ onViewAll, products }: TopSelli
                 growth: '0%',
                 tone: index % 2 === 0 ? 'orange' : 'blue',
               }))
-              : topSellingProducts).map((product, index) => (
+              : []).map((product, index) => (
               <tr key={product.name}>
                 <td>
                   <div className="analytics-product-cell">

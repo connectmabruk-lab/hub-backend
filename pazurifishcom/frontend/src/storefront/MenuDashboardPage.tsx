@@ -67,7 +67,7 @@ export default function MenuDashboardPage() {
       setLoading(true)
       setError('')
       try {
-        const response = await fetch(apiUrl('menu/posters'))
+        const response = await fetch(apiUrl('menu/posters'), { cache: 'no-store' })
         const payload: { posters?: unknown; error?: string } = await response.json()
         if (!response.ok) throw new Error(payload.error || 'Unable to load menu posters.')
         const rawPosters = payload.posters
@@ -91,7 +91,12 @@ export default function MenuDashboardPage() {
       }
     }
     void loadPosters()
-    return () => { active = false }
+    const refresh = () => setRetryCount((current) => current + 1)
+    window.addEventListener('pazuri-menu-updated', refresh)
+    return () => {
+      active = false
+      window.removeEventListener('pazuri-menu-updated', refresh)
+    }
   }, [retryCount])
 
   useEffect(() => {
@@ -199,7 +204,7 @@ export default function MenuDashboardPage() {
           <Utensils size={30} aria-hidden="true" className="menu-icon" />
           <div>
             <p className="menu-kicker">Pazuri Fish Menu</p>
-            <h1 className="menu-title">Today's Menu</h1>
+            <h1 className="menu-title">Today's Chef Special</h1>
             <p className="menu-subtitle">Explore our latest menus, meals, combos, and seasonal offers.</p>
           </div>
         </div>

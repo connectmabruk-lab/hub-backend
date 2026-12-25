@@ -6,7 +6,9 @@ from flask import Blueprint, current_app, jsonify, request
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from app.extensions import db
+from app.extensions import limiter
 from app.models import AdminUser, AdminToken
+from app.rate_limiting import email_identity_key
 
 auth_bp = Blueprint('auth', __name__, url_prefix='/api/auth')
 
@@ -78,6 +80,12 @@ def cleanup_expired_tokens():
 
 
 @auth_bp.post('/register')
+@limiter.limit(
+    '3 per hour',
+    key_func=email_identity_key,
+    escalate=True,
+    scope='admin-register-email',
+)
 def register_user():
     payload = request.get_json(silent=True) or {}
     name = payload.get('full_name') or payload.get('name')
@@ -105,6 +113,12 @@ def register_user():
 
 
 @auth_bp.post('/login')
+@limiter.limit(
+    '5 per 15 minutes',
+    key_func=email_identity_key,
+    escalate=True,
+    scope='admin-login-email',
+)
 def login_user():
     try:
         payload = request.get_json(silent=True) or {}
@@ -141,7 +155,7 @@ def login_user():
                 return jsonify({'error': 'Invalid credentials'}), 401
 
         token = secrets.token_urlsafe(32)
-        expires_at = datetime.utcnow() + timedelta(days=30)
+        expires_at = datetime.utcnow() + timedelta(hours=8)
         admin_token = AdminToken(token=token, email=email, expires_at=expires_at)
         db.session.add(admin_token)
         db.session.commit()

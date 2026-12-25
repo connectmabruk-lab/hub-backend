@@ -23,7 +23,7 @@ const INITIAL_FORM: PosterForm = {
   description: '',
   price: '',
   display_order: '',
-  is_published: false,
+  is_published: true,
 }
 
 const CATEGORY_OPTIONS = [
@@ -115,7 +115,7 @@ export default function MenuStudioAdminPage() {
 
   const startNewPoster = () => {
     setEditingId(null)
-    setForm({ ...INITIAL_FORM, is_published: false })
+    setForm(INITIAL_FORM)
     setError('')
     setMessage('')
   }
@@ -413,7 +413,7 @@ export default function MenuStudioAdminPage() {
 
             <label className="menu-studio-field">
               <span>Image URL</span>
-              <input type="text" value={form.image_url} onChange={(event) => updateForm({ image_url: event.target.value })} placeholder="https://… or /images/…" />
+              <input aria-label="Image URL" type="text" value={form.image_url} onChange={(event) => updateForm({ image_url: event.target.value })} placeholder="https://… or /images/…" />
               <small>Use an existing secure image URL or upload a file above.</small>
             </label>
 

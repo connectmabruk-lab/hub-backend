@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { ArrowLeft, Minus, Plus, ShoppingCart, X } from 'lucide-react'
 import { useNavigate, useLocation } from 'react-router-dom'
 import PazuriBrand from '../components/PazuriBrand/PazuriBrand.jsx'
-import { StorefrontImage, type Product, type CartItem, getProductPricing, formatKsh, CART_STORAGE_KEY, readCartItems, writeCartItems } from './shared'
+import { StorefrontImage, type Product, type CartItem, getCartItemPricing, formatKsh, CART_STORAGE_KEY, readCartItems, writeCartItems } from './shared'
 import './CartPage.css'
 
 export default function CartPage() {
@@ -20,12 +20,12 @@ export default function CartPage() {
   }, [])
 
   const cartCount = cart.reduce((total, item) => total + Number(item.quantity || 0), 0)
-  const subtotal = cart.reduce((sum, item) => sum + getProductPricing(item).price * Number(item.quantity || 0), 0)
+  const subtotal = cart.reduce((sum, item) => sum + getCartItemPricing(item).price * Number(item.quantity || 0), 0)
 
-  const updateQuantity = (productId: number, delta: number) => {
+  const updateQuantity = (productId: number, variationId: number | undefined, delta: number) => {
     setCart((current) => {
       const next = current.map((item) => {
-        if (item.id !== productId) return item
+        if (item.id !== productId || item.variation_id !== variationId) return item
         const nextQuantity = Math.max(0, Number(item.quantity || 0) + delta)
         return nextQuantity <= 0 ? null : { ...item, quantity: nextQuantity }
       }).filter(Boolean) as CartItem[]
@@ -34,9 +34,9 @@ export default function CartPage() {
     })
   }
 
-  const removeFromCart = (productId: number) => {
+  const removeFromCart = (productId: number, variationId: number | undefined) => {
     setCart((current) => {
-      const next = current.filter((item) => item.id !== productId)
+      const next = current.filter((item) => !(item.id === productId && item.variation_id === variationId))
       writeCartItems(next)
       return next
     })
@@ -82,7 +82,7 @@ export default function CartPage() {
           <>
             <div className="cart-items">
               {cart.map((item) => (
-                <div key={item.id} className="cart-item">
+                <div key={`${item.id}:${item.variation_id || 0}`} className="cart-item">
                   <StorefrontImage
                     source={item.image_url || item.image}
                     alt={item.name}
@@ -92,15 +92,16 @@ export default function CartPage() {
                   />
                   <div className="cart-item-copy">
                     <h4 className="cart-item-name">{item.name}</h4>
+                    {item.variation_name && <p className="cart-item-unit">{item.variation_name}</p>}
                     <p className="cart-item-unit">
-                      <span className="numeric">{formatKsh(getProductPricing(item).price)}</span>
+                      <span className="numeric">{formatKsh(getCartItemPricing(item).price)}</span>
                       {item.unit ? ` · ${item.unit}` : ''}
                     </p>
                     <div className="cart-controls">
                       <button
                         type="button"
                         className="cart-qty-btn cart-qty-decrease"
-                        onClick={() => updateQuantity(item.id, -1)}
+                        onClick={() => updateQuantity(item.id, item.variation_id, -1)}
                         aria-label={`Decrease quantity for ${item.name}`}
                       >
                         <Minus size={14} />
@@ -109,7 +110,7 @@ export default function CartPage() {
                       <button
                         type="button"
                         className="cart-qty-btn cart-qty-increase"
-                        onClick={() => updateQuantity(item.id, 1)}
+                        onClick={() => updateQuantity(item.id, item.variation_id, 1)}
                         aria-label={`Increase quantity for ${item.name}`}
                       >
                         <Plus size={14} />
@@ -117,7 +118,7 @@ export default function CartPage() {
                       <button
                         type="button"
                         className="cart-remove"
-                        onClick={() => removeFromCart(item.id)}
+                        onClick={() => removeFromCart(item.id, item.variation_id)}
                         aria-label={`Remove ${item.name} from basket`}
                       >
                         Remove
@@ -125,7 +126,7 @@ export default function CartPage() {
                     </div>
                   </div>
                   <strong className="cart-item-subtotal numeric">
-                    {formatKsh(getProductPricing(item).price * Number(item.quantity || 0))}
+                    {formatKsh(getCartItemPricing(item).price * Number(item.quantity || 0))}
                   </strong>
                 </div>
               ))}

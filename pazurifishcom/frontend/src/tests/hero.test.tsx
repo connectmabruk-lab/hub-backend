@@ -69,7 +69,11 @@ describe('Pazuri Fish homepage hero content (CMS only)', () => {
     render(<App />)
 
     await waitFor(() => expect(document.querySelectorAll('.hero-slide')).toHaveLength(1))
-    expect(document.querySelector('.hero-slide.active')).toHaveAttribute('src', 'https://res.cloudinary.com/pazuri-test/image/upload/cms-hero.webp')
+    expect(document.querySelector('.hero-slide.active')).toHaveAttribute(
+      'src',
+      'https://res.cloudinary.com/pazuri-test/image/upload/f_auto,q_auto,w_auto:100:1600/cms-hero.webp',
+    )
+    expect(screen.getByRole('link', { name: /Shop Now/ })).toHaveAttribute('href', '/shop')
     const heroSection = document.querySelector('.hero-section')
     expect(heroSection?.textContent).not.toContain('Fresh delivery every day')
     expect(heroSection?.textContent).not.toContain('Demo Hero')
@@ -131,7 +135,7 @@ describe('Pazuri Fish homepage hero content (CMS only)', () => {
     await waitFor(() => expect(document.querySelectorAll('.hero-slide')).toHaveLength(3))
     expect(document.querySelector('.hero-slide.active')).toHaveAttribute(
       'src',
-      'https://res.cloudinary.com/pazuri-test/image/upload/hero-a.webp',
+      'https://res.cloudinary.com/pazuri-test/image/upload/f_auto,q_auto,w_auto:100:1600/hero-a.webp',
     )
   })
 
@@ -157,7 +161,7 @@ describe('Pazuri Fish homepage hero content (CMS only)', () => {
     await waitFor(() => expect(document.querySelectorAll('.hero-slide')).toHaveLength(1))
     expect(document.querySelector('.hero-slide.active')).toHaveAttribute(
       'src',
-      'https://res.cloudinary.com/pazuri-test/image/upload/gone.webp',
+      'https://res.cloudinary.com/pazuri-test/image/upload/f_auto,q_auto,w_auto:100:1600/gone.webp',
     )
 
     unmount()

@@ -28,7 +28,7 @@ export default function RevenueOverviewCard({
   const [activeIndex, setActiveIndex] = useState<number | null>(null)
   const data = realChart !== undefined
     ? realChart.map((point) => ({ label: point.date, revenue: Number(point.revenue || 0), orders: 0 }))
-    : analyticsChartData[timeframe]
+    : [{ label: 'No data', revenue: 0, orders: 0 }]
   const maximum = metric === 'revenue' ? 20000 : 400
   const ticks = metric === 'revenue' ? [0, 5000, 10000, 15000, 20000] : [0, 100, 200, 300, 400]
   const tone = metric === 'revenue' ? 'orange' : 'blue'

@@ -6,9 +6,12 @@ from sqlalchemy import text, update
 from sqlalchemy.orm import joinedload
 
 from app.extensions import db
+from app.extensions import limiter
+from app.rate_limiting import phone_identity_key
 from app.google_maps import GoogleMapsError
 from app.models import (
     Customer,
+    CustomerActivityEvent,
     DeliveryDestination,
     DeliveryZone,
     LegalAcceptance,
@@ -48,6 +51,13 @@ def require_admin():
 
 
 @orders_bp.post('/orders')
+@limiter.limit('30 per minute', escalate=True, scope='create-order-ip')
+@limiter.limit(
+    '20 per hour',
+    key_func=phone_identity_key,
+    escalate=True,
+    scope='create-order-phone',
+)
 def create_order():
     payload = request.get_json(silent=True) or {}
     items = payload.get('items', [])
@@ -137,11 +147,24 @@ def create_order():
         variation = None
         variation_id = item.get('variation_id')
         if variation_id:
-            variation = ProductVariation.query.filter_by(id=int(variation_id), product_id=product.id, is_active=True).first()
+            if isinstance(variation_id, bool):
+                return jsonify({'error': 'The selected product variation is invalid.'}), 400
+            try:
+                variation_id = int(variation_id)
+            except (TypeError, ValueError):
+                return jsonify({'error': 'The selected product variation is invalid.'}), 400
+            variation = ProductVariation.query.filter_by(id=variation_id, product_id=product.id, is_active=True).first()
             if variation is None:
                 return jsonify({'error': 'The selected product variation is not available.'}), 400
             if quantity > variation.stock_quantity:
                 return jsonify({'error': f"Only {variation.stock_quantity} units of {variation.name} are available."}), 400
+        elif str(product.unit).casefold() == 'kg':
+            active_variations = ProductVariation.query.filter_by(
+                product_id=product.id,
+                is_active=True,
+            ).count()
+            if active_variations:
+                return jsonify({'error': 'Select an available weight for this product.'}), 400
         unit_price = float(variation.selling_price if variation is not None else product.selling_price)
         line_total = unit_price * quantity
         subtotal += line_total
@@ -502,6 +525,28 @@ def create_order():
         ))
 
     db.session.commit()
+    checkout_customer = None
+    auth_header = request.headers.get('Authorization', '')
+    if auth_header.startswith('Bearer '):
+        checkout_token = auth_header.split(' ', 1)[1].strip()
+        checkout_customer = Customer.query.filter_by(auth_token=checkout_token).first()
+    if checkout_customer is None:
+        phone_variants = {phone, f'+{phone}', f'0{phone[3:]}' if len(phone) >= 4 else ''}
+        phone_variants.discard('')
+        checkout_customer = Customer.query.filter(Customer.phone.in_(list(phone_variants))).first()
+    if checkout_customer is not None:
+        event_key = f'checkout-complete:{order.id}'
+        existing_checkout_event = CustomerActivityEvent.query.filter_by(event_key=event_key).first()
+        if existing_checkout_event is None:
+            db.session.add(CustomerActivityEvent(
+                customer_id=checkout_customer.id,
+                event_type='checkout_complete',
+                event_key=event_key,
+                session_id=str(payload.get('session_id') or '')[:120] or None,
+                order_id=order.id,
+                success=True,
+            ))
+            db.session.commit()
     order_response = Order.query.get(order.id).to_dict()
     try:
         notify_order_created(order)

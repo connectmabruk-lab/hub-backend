@@ -11,7 +11,7 @@ type CustomersByLocationCardProps = {
 export default function CustomersByLocationCard({ timeframe, onTimeframeChange, visitorCount }: CustomersByLocationCardProps) {
   const [activeLocation, setActiveLocation] = useState(0)
   const locations = visitorCount === undefined
-    ? customerLocations
+    ? [{ name: 'No visitor data', customers: '0', x: 50, y: 50, tone: 'orange' as const }]
     : [{ ...customerLocations[0], customers: visitorCount.toLocaleString() }]
   const active = locations[activeLocation]
 

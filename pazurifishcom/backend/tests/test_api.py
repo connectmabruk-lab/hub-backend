@@ -7,7 +7,7 @@ import os
 import sys
 import time
 from datetime import datetime, timedelta
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -38,7 +38,8 @@ import app.routes.orders as order_routes
 import app.routes.products as product_routes
 from app.config import Config, _normalize_database_url, _postgres_engine_options
 import app.config as app_config
-from app.payments.kopokopo.models import KopokopoPayment
+from app.payments.kopokopo.models import KopokopoPayment, KopokopoWebhookEvent
+from app.payments.kopokopo.service import PaymentStatus
 from app.extensions import db
 from app.models import (
     AdminSetting,
@@ -48,6 +49,7 @@ from app.models import (
     BusinessResetRun,
     Category,
     Customer,
+    CustomerEmailVerification,
     Deal,
     HeroContent,
     LoyaltyAccount,
@@ -62,6 +64,7 @@ from app.models import (
     OrderPaymentVerification,
     OrderStatusUpdate,
     OverviewBaseline,
+    PinResetRequest,
     Product,
     ProductVariation,
     ProductMediaCleanupJob,
@@ -498,7 +501,7 @@ def test_admin_login_requires_valid_credentials():
     assert 'token' in payload
 
 
-def test_repeated_recharge_approval_credits_wallet_once(monkeypatch):
+def test_admin_approval_route_cannot_credit_recharges(monkeypatch):
     app = create_app()
     client = app.test_client()
     headers = _authorized_admin_headers(client, monkeypatch)
@@ -535,16 +538,410 @@ def test_repeated_recharge_approval_credits_wallet_once(monkeypatch):
 
     url = f'/api/wallet/admin/recharges/{recharge_id}/approve'
     approved = client.post(url, headers=headers, json={'admin_note': 'Verified', 'confirm_receipt': True})
-    repeated = client.post(url, headers=headers, json={'admin_note': 'Verified again', 'confirm_receipt': True})
 
-    assert approved.status_code == 200
-    assert repeated.status_code == 400
+    assert approved.status_code == 410
     with app.app_context():
         wallet = db.session.get(WalletAccount, wallet_id)
-        assert wallet.balance == 75
-        assert wallet.total_deposited == 75
+        assert wallet.balance == 25
+        assert wallet.total_deposited == 25
+        assert WalletTransaction.query.filter_by(reference_id=str(recharge_id)).count() == 0
+        assert db.session.get(RechargeRequest, recharge_id).status == 'awaiting_verification'
+
+
+def test_customer_status_poll_automatically_credits_verified_payment(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    customer_token = 'customer-auto-recharge-token'
+    with app.app_context():
+        customer = Customer(
+            full_name='Customer Recharge Poll',
+            phone='254700000040',
+            auth_token=customer_token,
+            is_active=True,
+        )
+        db.session.add(customer)
+        db.session.flush()
+        recharge = RechargeRequest(
+            customer_id=customer.id,
+            amount=27.35,
+            payment_reference='recharge_1',
+            status='pending',
+        )
+        db.session.add(recharge)
+        db.session.flush()
+        recharge.payment_reference = f'recharge_{recharge.id}'
+        payment = KopokopoPayment(
+            payment_id='customer-poll-payment-1',
+            reference=recharge.payment_reference,
+            amount=2735,
+            currency='KES',
+            phone_number=customer.phone,
+            till_number='123456',
+            status='pending',
+            payment_metadata={'recharge_id': recharge.id, 'customer_id': customer.id},
+        )
+        db.session.add(payment)
+        db.session.commit()
+        recharge_id = recharge.id
+        provider_status = PaymentStatus(
+            payment_id=payment.payment_id,
+            status='completed',
+            amount=2735,
+            phone_number=customer.phone,
+            till_number='123456',
+            reference=recharge.payment_reference,
+            metadata={'recharge_id': recharge.id, 'customer_id': customer.id, 'receipt_number': 'POLL-RECEIPT'},
+            created_at=datetime.utcnow(),
+            updated_at=datetime.utcnow(),
+            currency='KES',
+        )
+
+    monkeypatch.setattr(
+        'app.routes.wallet.get_kopokopo_payment_service',
+        lambda: SimpleNamespace(get_payment_status=lambda payment_id: provider_status),
+    )
+    headers = {'Authorization': f'Bearer {customer_token}'}
+    first = client.get(f'/api/wallet/recharge/{recharge_id}/status', headers=headers)
+    second = client.get(f'/api/wallet/recharge/{recharge_id}/status', headers=headers)
+
+    assert first.status_code == second.status_code == 200
+    assert first.get_json()['recharge']['status'] == 'approved'
+    assert first.get_json()['payment']['status'] == 'completed'
+    assert first.get_json()['wallet']['balance'] == 27.35
+    with app.app_context():
+        wallet = WalletAccount.query.filter_by(customer_id=customer.id).one()
+        recharge = db.session.get(RechargeRequest, recharge_id)
+        assert recharge.provider_receipt_number == 'POLL-RECEIPT'
+        assert wallet.balance == 27.35
+        assert WalletTransaction.query.filter_by(
+            reference_id=str(recharge_id),
+            transaction_type='recharge_approved',
+        ).count() == 1
+
+
+def test_successful_webhook_is_audited_and_duplicate_does_not_double_credit(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    with app.app_context():
+        customer = Customer(full_name='Webhook Auto Customer', phone='254700000041')
+        db.session.add(customer)
+        db.session.flush()
+        recharge = RechargeRequest(
+            customer_id=customer.id,
+            amount=40,
+            payment_reference='recharge_1',
+            status='pending',
+        )
+        db.session.add(recharge)
+        db.session.flush()
+        recharge.payment_reference = f'recharge_{recharge.id}'
+        payment = KopokopoPayment(
+            payment_id='webhook-auto-payment-1',
+            reference=recharge.payment_reference,
+            amount=4000,
+            currency='KES',
+            phone_number=customer.phone,
+            till_number='123456',
+            status='pending',
+            payment_metadata={'recharge_id': recharge.id, 'customer_id': customer.id},
+        )
+        db.session.add(payment)
+        db.session.commit()
+        recharge_id = recharge.id
+        callback_payment = PaymentStatus(
+            payment_id=payment.payment_id,
+            status='processing',
+            amount=4000,
+            phone_number=customer.phone,
+            till_number='123456',
+            reference=recharge.payment_reference,
+            metadata={'recharge_id': recharge.id, 'customer_id': customer.id},
+            created_at=datetime.utcnow(),
+            updated_at=datetime.utcnow(),
+            currency='KES',
+        )
+        provider_payment = PaymentStatus(
+            payment_id=payment.payment_id,
+            status='completed',
+            amount=4000,
+            phone_number=customer.phone,
+            till_number='123456',
+            reference=recharge.payment_reference,
+            metadata={'recharge_id': recharge.id, 'customer_id': customer.id, 'receipt_number': 'WEBHOOK-RECEIPT'},
+            created_at=datetime.utcnow(),
+            updated_at=datetime.utcnow(),
+            currency='KES',
+        )
+
+    provider = SimpleNamespace(
+        verify_webhook_signature=lambda raw, signature: True,
+        parse_webhook_event=lambda payload: {
+            'event_type': 'incoming_payment',
+            'event_id': payload['id'],
+            'payment': callback_payment,
+        },
+        get_payment_status=lambda payment_id: provider_payment,
+    )
+    monkeypatch.setattr(
+        'app.payments.kopokopo.webhook.get_kopokopo_payment_service',
+        lambda: provider,
+    )
+    payload = {'id': 'webhook-auto-event-1', 'topic': 'incoming_payment'}
+    first = client.post('/api/payments/kopokopo/webhook', json=payload, headers={
+        'X-KopoKopo-Signature': 'test-signature',
+    })
+    duplicate = client.post('/api/payments/kopokopo/webhook', json=payload, headers={
+        'X-KopoKopo-Signature': 'test-signature',
+    })
+
+    assert first.status_code == 200
+    assert duplicate.status_code == 200
+    assert duplicate.get_json()['status'] == 'duplicate'
+    admin_headers = _authorized_admin_headers(client, monkeypatch)
+    dashboard = client.get(
+        '/api/wallet/admin/recharges?search=webhook-auto-payment-1',
+        headers=admin_headers,
+    )
+    assert dashboard.status_code == 200
+    dashboard_recharge = dashboard.get_json()['recharges'][0]
+    assert dashboard_recharge['payment_status'] == 'completed'
+    assert dashboard_recharge['recharge_status'] == 'approved'
+    assert dashboard_recharge['wallet_credit_status'] == 'completed'
+    assert dashboard_recharge['transaction_reference'] == 'webhook-auto-payment-1'
+    with app.app_context():
+        recharge = db.session.get(RechargeRequest, recharge_id)
+        wallet = WalletAccount.query.filter_by(customer_id=recharge.customer_id).one()
+        webhook_event = KopokopoWebhookEvent.query.filter_by(event_id='webhook-auto-event-1').one()
+        assert recharge.status == 'approved'
+        assert wallet.balance == 40
         assert WalletTransaction.query.filter_by(reference_id=str(recharge_id)).count() == 1
-        assert db.session.get(RechargeRequest, recharge_id).status == 'verified_and_credited'
+        assert webhook_event.processed is True
+        assert webhook_event.processing_error is None
+
+
+def test_webhook_returns_retryable_error_when_recharge_attempt_is_not_persisted(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    with app.app_context():
+        customer = Customer(full_name='Webhook Retry Customer', phone='254700000042')
+        db.session.add(customer)
+        db.session.flush()
+        recharge = RechargeRequest(
+            customer_id=customer.id,
+            amount=15,
+            payment_reference='recharge_1',
+            status='pending',
+        )
+        db.session.add(recharge)
+        db.session.flush()
+        recharge.payment_reference = f'recharge_{recharge.id}'
+        db.session.commit()
+        recharge_id = recharge.id
+        callback_payment = PaymentStatus(
+            payment_id='not-yet-persisted-payment',
+            status='completed',
+            amount=1500,
+            phone_number=customer.phone,
+            till_number='123456',
+            reference=recharge.payment_reference,
+            metadata={'recharge_id': recharge.id, 'customer_id': customer.id},
+            created_at=datetime.utcnow(),
+            updated_at=datetime.utcnow(),
+            currency='KES',
+        )
+
+    provider = SimpleNamespace(
+        verify_webhook_signature=lambda raw, signature: True,
+        parse_webhook_event=lambda payload: {
+            'event_type': 'incoming_payment',
+            'event_id': payload['id'],
+            'payment': callback_payment,
+        },
+        get_payment_status=lambda payment_id: pytest.fail('Unknown attempts should not be queried.'),
+    )
+    monkeypatch.setattr(
+        'app.payments.kopokopo.webhook.get_kopokopo_payment_service',
+        lambda: provider,
+    )
+    response = client.post(
+        '/api/payments/kopokopo/webhook',
+        json={'id': 'webhook-retry-event', 'topic': 'incoming_payment'},
+        headers={'X-KopoKopo-Signature': 'test-signature'},
+    )
+
+    assert response.status_code == 503
+    with app.app_context():
+        webhook_event = KopokopoWebhookEvent.query.filter_by(event_id='webhook-retry-event').one()
+        recharge = db.session.get(RechargeRequest, recharge_id)
+        assert webhook_event.processed is False
+        assert webhook_event.processing_error
+        assert recharge.status == 'pending'
+
+
+def test_pending_and_failed_recharges_cannot_be_approved(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+    with app.app_context():
+        customer = Customer(full_name='Unverified Recharger', phone='254700000014')
+        db.session.add(customer)
+        db.session.flush()
+        wallet = WalletAccount(
+            customer_id=customer.id,
+            balance=10,
+            total_deposited=10,
+            total_spent=0,
+        )
+        pending = RechargeRequest(
+            customer_id=customer.id,
+            amount=50,
+            payment_reference='recharge-pending-test',
+            status='pending',
+        )
+        failed = RechargeRequest(
+            customer_id=customer.id,
+            amount=75,
+            payment_reference='recharge-failed-test',
+            status='failed',
+        )
+        db.session.add_all([wallet, pending, failed])
+        db.session.commit()
+        recharge_ids = [pending.id, failed.id]
+        wallet_id = wallet.id
+
+    responses = [
+        client.post(
+            f'/api/wallet/admin/recharges/{recharge_id}/approve',
+            headers=headers,
+            json={'confirm_receipt': True},
+        )
+        for recharge_id in recharge_ids
+    ]
+
+    assert [response.status_code for response in responses] == [410, 410]
+    with app.app_context():
+        assert db.session.get(WalletAccount, wallet_id).balance == 10
+        assert WalletTransaction.query.count() == 0
+
+
+def test_wallet_summary_creates_persistent_wallet_for_existing_customer():
+    app = create_app()
+    client = app.test_client()
+    token = 'legacy-customer-wallet-summary-token'
+
+    with app.app_context():
+        customer = Customer(
+            full_name='Legacy Wallet Customer',
+            phone='254700000011',
+            auth_token=token,
+            is_active=True,
+        )
+        db.session.add(customer)
+        db.session.flush()
+        db.session.add_all([
+            RechargeRequest(
+                customer_id=customer.id,
+                amount=12,
+                payment_reference='legacy-pending-recharge',
+                status='pending',
+            ),
+            RechargeRequest(
+                customer_id=customer.id,
+                amount=25,
+                payment_reference='legacy-mismatched-recharge',
+                status='payment_mismatch',
+            ),
+        ])
+        db.session.commit()
+        customer_id = customer.id
+
+    response = client.get(
+        '/api/wallet/summary',
+        headers={'Authorization': f'Bearer {token}'},
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()['wallet']['balance'] == 0
+    assert response.get_json()['pending_recharge'] == 12
+    with app.app_context():
+        wallet = WalletAccount.query.filter_by(customer_id=customer_id).one()
+        assert wallet.balance == 0
+
+
+def test_customer_token_cannot_approve_recharge():
+    app = create_app()
+    client = app.test_client()
+    token = 'customer-cannot-approve-token'
+
+    with app.app_context():
+        customer = Customer(
+            full_name='Wallet Customer',
+            phone='254700000012',
+            auth_token=token,
+            is_active=True,
+        )
+        db.session.add(customer)
+        db.session.flush()
+        recharge = RechargeRequest(
+            customer_id=customer.id,
+            amount=50,
+            payment_reference='recharge_customer-auth-test',
+            status='awaiting_verification',
+        )
+        db.session.add(recharge)
+        db.session.commit()
+        recharge_id = recharge.id
+
+    response = client.post(
+        f'/api/wallet/admin/recharges/{recharge_id}/approve',
+        headers={'Authorization': f'Bearer {token}'},
+        json={'confirm_receipt': True},
+    )
+
+    assert response.status_code == 401
+
+
+def test_admin_recharge_dashboard_returns_separate_verified_statuses(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+    with app.app_context():
+        customer = Customer(full_name='Dashboard Customer', phone='254700000013')
+        db.session.add(customer)
+        db.session.flush()
+        recharge = RechargeRequest(
+            customer_id=customer.id,
+            amount=50,
+            payment_reference='recharge_dashboard-test',
+            provider_transaction_ref='provider-dashboard-test',
+            provider_receipt_number='receipt-dashboard-test',
+            status='awaiting_verification',
+        )
+        payment = KopokopoPayment(
+            id=987655,
+            payment_id='payment-dashboard-test',
+            reference='recharge_dashboard-test',
+            amount=5000,
+            currency='KES',
+            phone_number=customer.phone,
+            till_number='123456',
+            status='completed',
+        )
+        db.session.add_all([recharge, payment])
+        db.session.commit()
+
+    response = client.get(
+        '/api/wallet/admin/recharges?status=successful&search=provider-dashboard-test',
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    result = response.get_json()['recharges']
+    assert len(result) == 1
+    assert result[0]['payment_status'] == 'completed'
+    assert result[0]['payment_verified'] is True
+    assert result[0]['approval_status'] == 'pending'
+    assert result[0]['provider_receipt_number'] == 'receipt-dashboard-test'
 
 
 def test_latest_orders_requires_admin_and_reports_new_order_cursor(monkeypatch):
@@ -600,6 +997,45 @@ def test_latest_orders_requires_admin_and_reports_new_order_cursor(monkeypatch):
 
     invalid_cursor = client.get('/api/orders/latest?after_id=-1', headers=headers)
     assert invalid_cursor.status_code == 400
+
+
+def test_category_name_slug_and_id_filters_return_the_same_products():
+    app = create_app()
+    client = app.test_client()
+
+    with app.app_context():
+        category = Category.query.filter_by(name='Raw Fish Butchery').first()
+        if category is None:
+            category = Category(
+                name='Raw Fish Butchery',
+                slug='raw-fish-butchery',
+                is_active=True,
+                show_on_homepage=True,
+            )
+            db.session.add(category)
+            db.session.flush()
+        db.session.add(Product(
+            name='Category Filter Tilapia',
+            description='Filtered by category.',
+            category='Raw Fish Butchery',
+            category_id=category.id,
+            selling_price=500,
+            unit='kg',
+            stock_quantity=10,
+            is_available=True,
+        ))
+        db.session.commit()
+        category_id = category.id
+
+    for query in (
+        f'category_id={category_id}',
+        'category=Raw%20Fish%20Butchery',
+        'category=raw-fish-butchery',
+    ):
+        response = client.get(f'/api/products?{query}&per_page=100')
+        assert response.status_code == 200
+        products = response.get_json()['products']
+        assert any(product['name'] == 'Category Filter Tilapia' for product in products)
 
 
 def test_product_detail_endpoint_uses_database_id():
@@ -1084,7 +1520,7 @@ def test_admin_product_create_and_edit_preserve_all_approved_categories(monkeypa
     monkeypatch.setattr(
         product_routes,
         'upload_image_file',
-        lambda image: f'https://example.test/{image.filename}',
+        lambda image, *args, **kwargs: f'https://example.test/{image.filename}',
     )
 
     for index, category_name in enumerate(APPROVED_CATEGORY_NAMES):
@@ -1348,6 +1784,75 @@ def test_loyalty_rules_use_floor_per_ksh100_and_ten_ksh_per_point():
         assert calculate_loyalty_points(500) == 5
 
 
+def test_weight_variations_are_persisted_and_validated(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+    with app.app_context():
+        product = Product.query.filter_by(unit='kg').first()
+        if product is None:
+            category = Category.query.filter_by(name='Raw Fish Butchery').first()
+            product = Product(
+                name='Weight test tilapia',
+                description='Weight test',
+                category='Raw Fish Butchery',
+                category_id=category.id if category else None,
+                selling_price=500,
+                unit='kg',
+                stock_quantity=20,
+                is_available=True,
+            )
+            db.session.add(product)
+            db.session.commit()
+            product_id = product.id
+        else:
+            product_id = product.id
+
+    response = client.put(
+        f'/api/admin/products/{product_id}',
+        headers=headers,
+        json={
+            'unit': 'kg',
+            'variations': [
+                {'name': '200g', 'selling_price': 150, 'stock_quantity': 8, 'is_active': True, 'is_default': True},
+                {'name': '300g', 'selling_price': 220, 'stock_quantity': 7, 'is_active': True, 'is_default': False},
+                {'name': '400g', 'selling_price': 290, 'stock_quantity': 6, 'is_active': True, 'is_default': False},
+                {'name': '500g', 'selling_price': 350, 'stock_quantity': 5, 'is_active': True, 'is_default': False},
+                {'name': '700g', 'selling_price': 480, 'stock_quantity': 4, 'is_active': True, 'is_default': False},
+                {'name': '1kg', 'selling_price': 680, 'stock_quantity': 3, 'is_active': True, 'is_default': False},
+                {'name': '1.1kg', 'selling_price': 740, 'stock_quantity': 2, 'is_active': True, 'is_default': False},
+                {'name': '1.2kg', 'selling_price': 810, 'stock_quantity': 1, 'is_active': True, 'is_default': False},
+            ],
+        },
+    )
+    assert response.status_code == 200
+    assert [item['name'] for item in response.get_json()['product']['variations']] == [
+        '200g', '300g', '400g', '500g', '700g', '1kg', '1.1kg', '1.2kg',
+    ]
+    assert response.get_json()['product']['variations'][0]['is_default'] is True
+
+    invalid_weight = client.put(
+        f'/api/admin/products/{product_id}',
+        headers=headers,
+        json={'variations': [
+            {'name': '100g', 'selling_price': 100, 'stock_quantity': 8, 'is_active': True, 'is_default': True},
+        ]},
+    )
+    assert invalid_weight.status_code == 400
+    assert '200g' in invalid_weight.get_json()['error']
+
+    duplicate = client.put(
+        f'/api/admin/products/{product_id}',
+        headers=headers,
+        json={'variations': [
+            {'name': '500g', 'selling_price': 250, 'stock_quantity': 8, 'is_active': True, 'is_default': True},
+            {'name': '500g', 'selling_price': 500, 'stock_quantity': 5, 'is_active': True, 'is_default': False},
+        ]},
+    )
+    assert duplicate.status_code == 400
+    assert 'unique' in duplicate.get_json()['error'].lower()
+
+
 def test_product_variation_is_saved_in_order_items():
     app = create_app()
     client = app.test_client()
@@ -1507,7 +2012,7 @@ def test_category_crud_preserves_product_data_and_deleted_categories_stay_delete
         db.session.commit()
 
     duplicate = client.post('/api/admin/categories', headers=headers, json={
-        'name': 'Raw Fish Butchery',
+        'name': 'Fish Butchery',
         'description': 'Fresh fish selection',
         'image_url': 'https://res.cloudinary.com/pazuri-test/image/upload/raw-fish.jpg',
         'display_order': 1,
@@ -1563,6 +2068,29 @@ def test_category_crud_preserves_product_data_and_deleted_categories_stay_delete
         assert saved_product.selling_price == 750
         assert saved_product.stock_quantity == 8
         assert saved_product.image_url.endswith('/product.jpg')
+    updated_homepage = client.get('/api/categories/homepage').get_json()['categories']
+    updated_public_category = next(item for item in updated_homepage if item['id'] == category_id)
+    assert updated_public_category['name'] == 'Raw Fish Butchery'
+    assert updated_public_category['image_url'].endswith('/cooked-fish.jpg')
+
+    created_category = client.post('/api/admin/categories', headers=headers, json={
+        'name': 'Seasonal Catch',
+        'description': 'Seasonal offerings',
+        'image_url': 'https://res.cloudinary.com/pazuri-test/image/upload/seasonal-catch.jpg',
+        'display_order': 7,
+    })
+    assert created_category.status_code == 201
+    seasonal = created_category.get_json()['category']
+    assert seasonal['name'] == 'Seasonal Catch'
+    assert seasonal['id'] > 0
+    duplicate_created_category = client.post('/api/admin/categories', headers=headers, json={
+        'name': '  Seasonal   Catch ',
+        'description': 'Duplicate should not be created',
+        'image_url': 'https://res.cloudinary.com/pazuri-test/image/upload/seasonal-catch.jpg',
+        'display_order': 8,
+    })
+    assert duplicate_created_category.status_code == 400
+    assert any(item['id'] == seasonal['id'] for item in client.get('/api/categories/homepage').get_json()['categories'])
 
     target_id = next(
         item['id'] for item in existing_categories.get_json()['categories']
@@ -2660,3 +3188,265 @@ def test_notification_devices_require_admin_auth_and_keep_subscription_keys_priv
 
     deleted = client.delete(f'/api/admin/notifications/devices/{device_id}', headers=headers)
     assert deleted.status_code == 200
+
+
+def test_admin_pin_recovery_emails_registered_customer_and_persists_only_hash(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+    with app.app_context():
+        customer = Customer(
+            full_name='Recovery Customer',
+            phone='+254712345678',
+            email='recovery@example.test',
+            is_active=True,
+        )
+        db.session.add(customer)
+        db.session.commit()
+        customer_id = customer.id
+
+    unverified = client.post(
+        '/api/admin/security/reset-requests',
+        headers=headers,
+        json={'phone': '+254712345678'},
+    )
+    assert unverified.status_code == 422
+    with app.app_context():
+        db.session.get(Customer, customer_id).email_verified_at = datetime.utcnow()
+        db.session.commit()
+
+    sent = {}
+
+    class ResendStub:
+        def send_customer_pin_recovery(self, **kwargs):
+            sent.update(kwargs)
+            return {'id': 'resend-message-123'}
+
+    monkeypatch.setattr('app.routes.security.get_resend_service', lambda: ResendStub())
+    response = client.post(
+        '/api/admin/security/reset-requests',
+        headers=headers,
+        json={'phone': '712345678'},
+    )
+
+    assert response.status_code == 201
+    result = response.get_json()
+    assert result['delivery_status'] == 'accepted'
+    assert result['recipient_email'] == 'r***@example.test'
+    assert 'temporary_code' not in result
+    assert sent['customer_email'] == 'recovery@example.test'
+    assert len(sent['recovery_code']) == 6
+    with app.app_context():
+        reset = PinResetRequest.query.filter_by(customer_id=customer_id).one()
+        assert reset.status == 'pending'
+        assert reset.email_status == 'accepted'
+        assert reset.email_provider_id == 'resend-message-123'
+        assert reset.temporary_code_hash != sent['recovery_code']
+
+
+def test_resend_pin_recovery_uses_existing_sender_and_registered_recipient(monkeypatch):
+    from app.email_service import ResendEmailService
+
+    sent = {}
+
+    class ResendResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {'id': 'resend-recovery-message'}
+
+    def fake_post(url, **kwargs):
+        sent['url'] = url
+        sent['payload'] = kwargs['json']
+        sent['headers'] = kwargs['headers']
+        return ResendResponse()
+
+    monkeypatch.setattr('app.email_service.requests.post', fake_post)
+    service = ResendEmailService(api_key='test-resend-key', from_email='Pazuri Fish <verified@example.test>')
+    result = service.send_customer_pin_recovery(
+        customer_email='registered@example.test',
+        customer_name='<Customer>',
+        recovery_code='123456',
+        expires_at=datetime(2030, 1, 1),
+    )
+
+    assert result['id'] == 'resend-recovery-message'
+    assert sent['url'] == ResendEmailService.API_URL
+    assert sent['payload']['to'] == ['registered@example.test']
+    assert sent['payload']['from'] == 'Pazuri Fish <verified@example.test>'
+    assert '&lt;Customer&gt;' in sent['payload']['html']
+    assert '123456' in sent['payload']['text']
+
+
+def test_admin_pin_recovery_email_failure_preserves_existing_active_code(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+    with app.app_context():
+        customer = Customer(
+            full_name='Recovery Customer',
+            phone='0712345678',
+            email='recovery@example.test',
+            email_verified_at=datetime.utcnow(),
+            is_active=True,
+        )
+        db.session.add(customer)
+        db.session.flush()
+        active_reset = PinResetRequest(
+            customer_id=customer.id,
+            phone='0712345678',
+            temporary_code_hash='existing-hash',
+            status='pending',
+            email_status='accepted',
+            expires_at=datetime.utcnow() + timedelta(minutes=10),
+        )
+        db.session.add(active_reset)
+        db.session.commit()
+        active_reset_id = active_reset.id
+
+    class FailedResendStub:
+        def send_customer_pin_recovery(self, **kwargs):
+            from app.email_service import ResendEmailError
+            raise ResendEmailError('provider unavailable')
+
+    monkeypatch.setattr('app.routes.security.get_resend_service', lambda: FailedResendStub())
+    response = client.post(
+        '/api/admin/security/reset-requests',
+        headers=headers,
+        json={'phone': '0712345678'},
+    )
+
+    assert response.status_code == 502
+    with app.app_context():
+        assert db.session.get(PinResetRequest, active_reset_id).status == 'pending'
+        failed_reset = PinResetRequest.query.filter_by(email_status='failed').one()
+        assert failed_reset.status == 'rejected'
+
+
+def test_customer_verifies_registered_email_before_pin_recovery(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    with app.app_context():
+        customer = Customer(
+            full_name='Customer Reset',
+            phone='254712345678',
+            email='customer-reset@example.test',
+            is_active=True,
+        )
+        db.session.add(customer)
+        db.session.commit()
+        customer_id = customer.id
+
+    blocked_reset = client.post('/api/customer/pin-reset/request', json={'phone': '+254712345678'})
+    assert blocked_reset.status_code == 202
+    assert 'recovery_code' not in blocked_reset.get_json()
+    with app.app_context():
+        assert PinResetRequest.query.filter_by(customer_id=customer_id).count() == 0
+
+    sent = {}
+
+    class ResendStub:
+        def send_customer_pin_recovery(self, **kwargs):
+            sent['recovery'] = kwargs
+            return {'id': 'resend-customer-reset'}
+
+        def send_customer_email_verification(self, **kwargs):
+            sent['verification'] = kwargs
+            return {'id': 'resend-email-verification'}
+
+    monkeypatch.setattr('app.routes.customer_auth.get_resend_service', lambda: ResendStub())
+    verification_request = client.post(
+        '/api/customer/email-verification/request',
+        json={'phone': '+254 712 345 678'},
+    )
+    assert verification_request.status_code == 202
+    assert 'code' not in verification_request.get_json()
+    assert sent['verification']['customer_email'] == 'customer-reset@example.test'
+
+    verified = client.post(
+        '/api/customer/email-verification/confirm',
+        json={
+            'phone': '0712345678',
+            'code': sent['verification']['verification_code'],
+        },
+    )
+    assert verified.status_code == 200
+
+    response = client.post('/api/customer/pin-reset/request', json={'phone': '+254 712 345 678'})
+
+    assert response.status_code == 202
+    assert 'request_id' not in response.get_json()
+    assert sent['recovery']['customer_email'] == 'customer-reset@example.test'
+    reset_complete = client.post(
+        '/api/customer/pin-reset/confirm',
+        json={
+            'phone': '0712345678',
+            'code': sent['recovery']['recovery_code'],
+            'new_pin': '4826',
+        },
+    )
+    assert reset_complete.status_code == 200
+    replayed = client.post(
+        '/api/customer/pin-reset/confirm',
+        json={
+            'phone': '0712345678',
+            'code': sent['recovery']['recovery_code'],
+            'new_pin': '1947',
+        },
+    )
+    assert replayed.status_code == 400
+    with app.app_context():
+        from app.pin_security import verify_pin
+
+        customer = db.session.get(Customer, customer_id)
+        assert customer.email_verified_at is not None
+        assert verify_pin(customer.pin_hash, '4826')
+        verification = CustomerEmailVerification.query.filter_by(customer_id=customer_id).one()
+        assert verification.status == 'verified'
+        reset = PinResetRequest.query.filter_by(customer_id=customer_id).one()
+        assert reset.status == 'completed'
+        assert reset.email_status == 'accepted'
+        assert reset.email_provider_id == 'resend-customer-reset'
+
+
+def test_admin_loyalty_details_include_live_customer_profile(monkeypatch):
+    app = create_app()
+    client = app.test_client()
+    headers = _authorized_admin_headers(client, monkeypatch)
+    with app.app_context():
+        customer = Customer(
+            full_name='Loyalty Customer',
+            phone='254711222333',
+            email='loyalty@example.test',
+            is_active=True,
+        )
+        db.session.add(customer)
+        db.session.flush()
+        account = LoyaltyAccount(
+            customer_id=customer.id,
+            customer_name=customer.full_name,
+            phone=customer.phone,
+            email=customer.email,
+            available_points=42,
+        )
+        db.session.add(account)
+        db.session.commit()
+        account_id = account.id
+
+    response = client.get(f'/api/loyalty/customers/{account_id}', headers=headers)
+
+    assert response.status_code == 200
+    data = response.get_json()
+    assert data['customer'] == {
+        'id': data['account']['customer_id'],
+        'name': 'Loyalty Customer',
+        'email': 'loyalty@example.test',
+        'phone': '254711222333',
+        'points_balance': 42,
+        'created_at': data['customer']['created_at'],
+        'status': 'active',
+    }
+    assert data['transactions'] == []
+    assert data['redemptions'] == []
+    assert data['orders'] == []

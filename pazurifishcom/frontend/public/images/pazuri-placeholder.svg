@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600" viewBox="0 0 800 600" role="img" aria-label="Pazuri Fish placeholder">
+  <rect width="800" height="600" fill="#f3f7fa"/>
+  <circle cx="400" cy="248" r="118" fill="#e1edf4"/>
+  <path d="M328 248c42-72 135-72 177 0-42 72-135 72-177 0Z" fill="#9abbd0"/>
+  <circle cx="455" cy="226" r="8" fill="#075b96"/>
+  <text x="400" y="430" text-anchor="middle" fill="#075b96" font-family="Arial, sans-serif" font-size="34" font-weight="700">PAZURI FISH</text>
+  <text x="400" y="470" text-anchor="middle" fill="#607d8b" font-family="Arial, sans-serif" font-size="22">Image unavailable</text>
+</svg>

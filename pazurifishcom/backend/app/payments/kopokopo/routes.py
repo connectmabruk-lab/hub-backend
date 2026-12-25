@@ -25,12 +25,21 @@ from app.payments.kopokopo.exceptions import (
     KopokopoAuthenticationError,
 )
 from app.phone_numbers import normalize_kenyan_phone
+from app.extensions import limiter
+from app.rate_limiting import order_identity_key
 
 # Create blueprint
 kopokopo_bp = Blueprint('kopokopo', __name__, url_prefix='/api/payments/kopokopo')
 
 
 @kopokopo_bp.route('/initiate', methods=['POST'])
+@limiter.limit('10 per hour', escalate=True, scope='kopokopo-initiate-ip')
+@limiter.limit(
+    '5 per hour',
+    key_func=order_identity_key,
+    escalate=True,
+    scope='kopokopo-initiate-order',
+)
 def initiate_payment():
     """
     Initiate an incoming payment (STK Push).
@@ -287,6 +296,7 @@ def get_payment_status_by_reference(reference: str):
 
 
 @kopokopo_bp.route('/status/order/<int:order_id>', methods=['GET'])
+@limiter.limit('60 per minute', escalate=True, scope='kopokopo-status-order')
 def get_payment_status_by_order(order_id: int):
     """
     Get payment status for a specific order (customer-facing).
@@ -354,6 +364,19 @@ def get_payment_status_by_order(order_id: int):
                 try:
                     service = get_kopokopo_payment_service()
                     status = service.get_payment_status(local_payment.payment_id)
+                    if status.reference and status.reference != local_payment.reference:
+                        raise KopokopoValidationError(
+                            'Provider payment reference does not match the stored order.'
+                        )
+                    if status.amount and status.amount != local_payment.amount:
+                        raise KopokopoValidationError(
+                            'Provider payment amount does not match the stored order amount.'
+                        )
+                    from app.payments.kopokopo.polling import PaymentPollingService
+                    PaymentPollingService(service=service, app=current_app._get_current_object())._update_payment_from_status(
+                        local_payment,
+                        status,
+                    )
                     payment_status = status.status
                     payment_data = {
                         'payment_id': status.payment_id,
@@ -379,6 +402,10 @@ def get_payment_status_by_order(order_id: int):
 
         return jsonify(response), 200
 
+    except KopokopoValidationError as exc:
+        db.session.rollback()
+        current_app.logger.warning("Payment status validation rejected: %s", exc)
+        return jsonify({'error': 'Payment status could not be reconciled safely.'}), 409
     except Exception as exc:
         current_app.logger.exception("Payment status by order error: %s", exc)
         return jsonify({'error': 'Internal server error'}), 500

@@ -7,6 +7,29 @@ from flask import current_app, has_app_context
 from sqlalchemy import UniqueConstraint, text
 
 
+class RateLimitBucket(db.Model):
+    __tablename__ = 'rate_limit_buckets'
+    __table_args__ = (
+        db.Index('ix_rate_limit_buckets_expires_at', 'expires_at'),
+        db.CheckConstraint(
+            'hit_count >= 0',
+            name='ck_rate_limit_buckets_hit_count_nonnegative',
+        ),
+        db.CheckConstraint(
+            'strikes >= 0',
+            name='ck_rate_limit_buckets_strikes_nonnegative',
+        ),
+    )
+
+    bucket_key = db.Column(db.String(64), primary_key=True)
+    window_start = db.Column(db.DateTime(timezone=True), nullable=False)
+    hit_count = db.Column(db.Integer, nullable=False, default=0, server_default='0')
+    strikes = db.Column(db.Integer, nullable=False, default=0, server_default='0')
+    last_violation_window = db.Column(db.DateTime(timezone=True))
+    blocked_until = db.Column(db.DateTime(timezone=True))
+    expires_at = db.Column(db.DateTime(timezone=True), nullable=False)
+
+
 def get_cdn_url(path: str) -> str:
     """Convert a local path or URL to CDN URL if CDN is configured."""
     if not path:
@@ -47,11 +70,19 @@ class Product(db.Model):
     # Composite indexes for common query patterns
     __table_args__ = (
         db.Index('ix_product_available_category', 'is_available', 'category'),
+        db.Index('ix_product_available_category_id', 'is_available', 'category_id'),
         db.Index('ix_product_available_featured', 'is_available', 'featured'),
         db.Index('ix_product_category_featured', 'category', 'featured'),
     )
 
     variations = db.relationship('ProductVariation', backref='product', lazy=True, cascade='all, delete-orphan')
+    specifications_records = db.relationship(
+        'ProductSpecification',
+        backref='product',
+        lazy=True,
+        cascade='all, delete-orphan',
+        order_by='ProductSpecification.sort_order',
+    )
 
     def to_dict(self):
         try:
@@ -60,21 +91,26 @@ class Product(db.Model):
             serving_sizes = []
         if not isinstance(serving_sizes, list):
             serving_sizes = []
+        explicit_specs = self.specifications_records
         specs = []
-        if self.specifications:
+        if explicit_specs:
+            specs = [
+                spec.to_dict()
+                for spec in explicit_specs
+                if spec.is_available and str(spec.label or '').strip()
+            ]
+        elif self.specifications:
             try:
-                for spec in json.loads(self.specifications):
-                    if isinstance(spec, dict):
-                        specs.append(spec)
-                    else:
-                        specs.append({'label': str(spec), 'quantity_value': 0, 'unit': 'kg', 'pricing_type': 'calculated', 'price': 0, 'is_price_overridden': False, 'is_available': True, 'sort_order': 0})
+                legacy_specs = json.loads(self.specifications)
+                if isinstance(legacy_specs, list):
+                    for spec in legacy_specs:
+                        if isinstance(spec, dict):
+                            specs.append(spec)
+                        elif str(spec).strip():
+                            specs.append({'label': str(spec), 'quantity_value': 0, 'unit': 'kg', 'pricing_type': 'calculated', 'price': 0, 'is_price_overridden': False, 'is_available': True, 'sort_order': 0})
             except (TypeError, ValueError):
-                specs = [{'label': self.specifications or '', 'quantity_value': 0, 'unit': 'kg', 'pricing_type': 'calculated', 'price': 0, 'is_price_overridden': False, 'is_available': True, 'sort_order': 0}]
-        
-        # Also load explicit specifications from the new model
-        explicit_specs = ProductSpecification.query.filter_by(product_id=self.id, is_available=True).order_by(ProductSpecification.sort_order.asc()).all()
-        for spec in explicit_specs:
-            specs.append(spec.to_dict())
+                if str(self.specifications).strip():
+                    specs = [{'label': self.specifications.strip(), 'quantity_value': 0, 'unit': 'kg', 'pricing_type': 'calculated', 'price': 0, 'is_price_overridden': False, 'is_available': True, 'sort_order': 0}]
         
         return {
             'id': self.id,
@@ -115,6 +151,7 @@ class ProductVariation(db.Model):
     selling_price = db.Column(db.Float, nullable=False, default=0.0)
     stock_quantity = db.Column(db.Integer, nullable=False, default=0)
     is_active = db.Column(db.Boolean, nullable=False, default=True, index=True)
+    is_default = db.Column(db.Boolean, nullable=False, default=False, index=True)
     display_order = db.Column(db.Integer, nullable=False, default=0)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -133,6 +170,7 @@ class ProductVariation(db.Model):
             'price': float(self.selling_price),
             'stock_quantity': int(self.stock_quantity),
             'is_active': bool(self.is_active),
+            'is_default': bool(self.is_default),
             'display_order': int(self.display_order),
         }
 
@@ -143,6 +181,7 @@ class ProductSpecification(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     product_id = db.Column(db.Integer, db.ForeignKey('products.id'), nullable=False, index=True)
     label = db.Column(db.String(200), nullable=False, default='')
+    value = db.Column(db.Text, nullable=False, default='')
     quantity_value = db.Column(db.Float, nullable=False, default=1.0)
     unit = db.Column(db.String(50), nullable=False, default='kg')
     pricing_type = db.Column(db.String(20), nullable=False, default='calculated')
@@ -163,6 +202,7 @@ class ProductSpecification(db.Model):
             'id': self.id,
             'product_id': self.product_id,
             'label': self.label,
+            'value': str(self.value or ''),
             'quantity_value': float(self.quantity_value),
             'unit': self.unit,
             'pricing_type': self.pricing_type,
@@ -339,10 +379,11 @@ class Customer(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     full_name = db.Column(db.String(200), nullable=False)
     phone = db.Column(db.String(80), nullable=False, unique=True, index=True)
-    email = db.Column(db.String(200))
+    email = db.Column(db.String(200), unique=True, index=True)
     pin_hash = db.Column(db.String(255))
     auth_token = db.Column(db.String(255), unique=True, index=True)
     is_active = db.Column(db.Boolean, default=True)
+    email_verified_at = db.Column(db.DateTime)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -352,6 +393,8 @@ class Customer(db.Model):
             'full_name': self.full_name,
             'phone': self.phone,
             'email': self.email,
+            'email_verified': self.email_verified_at is not None,
+            'email_verified_at': self.email_verified_at.isoformat() if self.email_verified_at else None,
             'is_active': self.is_active,
             'created_at': self.created_at.isoformat() if self.created_at else None,
         }
@@ -395,6 +438,21 @@ class AnalyticsEvent(db.Model):
     path = db.Column(db.String(255), nullable=False, default='/')
     page_title = db.Column(db.String(255), nullable=True)
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
+
+
+class CustomerActivityEvent(db.Model):
+    __tablename__ = 'customer_activity_events'
+
+    id = db.Column(db.Integer, primary_key=True)
+    customer_id = db.Column(db.Integer, db.ForeignKey('customers.id'), nullable=False, index=True)
+    event_type = db.Column(db.String(40), nullable=False, index=True)
+    event_key = db.Column(db.String(120), unique=True, index=True)
+    session_id = db.Column(db.String(120), nullable=True)
+    order_id = db.Column(db.Integer, db.ForeignKey('orders.id'), nullable=True, index=True)
+    success = db.Column(db.Boolean, nullable=False, default=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
+
+    customer = db.relationship('Customer', backref=db.backref('activity_events', lazy=True))
 
 
 class Order(db.Model):
@@ -1209,6 +1267,11 @@ class RechargeRequest(db.Model):
             'expired': 'Expired',
             'payment_mismatch': 'Failed',
         }.get(self.status, str(self.status).replace('_', ' ').title())
+        approval_status = {
+            'verified_and_credited': 'approved',
+            'approved': 'approved',
+            'rejected': 'rejected',
+        }.get(self.status, 'pending')
         return {
             'id': self.id,
             'customer_id': self.customer_id,
@@ -1220,6 +1283,7 @@ class RechargeRequest(db.Model):
             'payment_method': self.payment_method,
             'status': self.status,
             'status_display': status_display,
+            'approval_status': approval_status,
             'admin_note': self.admin_note,
             'approved_by': self.approved_by,
             'approved_at': self.approved_at.isoformat() if self.approved_at else None,
@@ -1289,6 +1353,8 @@ class PinResetRequest(db.Model):
     attempts = db.Column(db.Integer, nullable=False, default=0)
     max_attempts = db.Column(db.Integer, nullable=False, default=5)
     failure_reason = db.Column(db.String(200))
+    email_status = db.Column(db.String(24), nullable=False, default='not_sent')
+    email_provider_id = db.Column(db.String(120))
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
     expires_at = db.Column(db.DateTime, nullable=False, index=True)
     approved_by = db.Column(db.Integer, db.ForeignKey('admin_users.id'))
@@ -1302,7 +1368,7 @@ class PinResetRequest(db.Model):
     approver = db.relationship('AdminUser', foreign_keys=[approved_by], lazy=True)
     rejecter = db.relationship('AdminUser', foreign_keys=[rejected_by], lazy=True)
 
-    def to_dict(self, include_code=False):
+    def to_dict(self):
         data = {
             'id': self.id,
             'customer_id': self.customer_id,
@@ -1311,6 +1377,8 @@ class PinResetRequest(db.Model):
             'attempts': self.attempts,
             'max_attempts': self.max_attempts,
             'failure_reason': self.failure_reason,
+            'email_status': self.email_status,
+            'email_provider_id': self.email_provider_id,
             'created_at': self.created_at.isoformat() if self.created_at else None,
             'expires_at': self.expires_at.isoformat() if self.expires_at else None,
             'approved_at': self.approved_at.isoformat() if self.approved_at else None,
@@ -1318,9 +1386,26 @@ class PinResetRequest(db.Model):
             'rejection_reason': self.rejection_reason,
             'completed_at': self.completed_at.isoformat() if self.completed_at else None,
         }
-        if include_code:
-            data['temporary_code'] = self.temporary_code_hash
         return data
+
+
+class CustomerEmailVerification(db.Model):
+    __tablename__ = 'customer_email_verifications'
+
+    id = db.Column(db.Integer, primary_key=True)
+    customer_id = db.Column(db.Integer, db.ForeignKey('customers.id'), nullable=False, index=True)
+    email = db.Column(db.String(200), nullable=False)
+    code_hash = db.Column(db.String(255), nullable=False)
+    status = db.Column(db.String(24), nullable=False, default='issuing', index=True)
+    attempts = db.Column(db.Integer, nullable=False, default=0)
+    max_attempts = db.Column(db.Integer, nullable=False, default=5)
+    failure_reason = db.Column(db.String(200))
+    email_provider_id = db.Column(db.String(120))
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
+    expires_at = db.Column(db.DateTime, nullable=False, index=True)
+    verified_at = db.Column(db.DateTime)
+
+    customer = db.relationship('Customer', backref=db.backref('email_verifications', lazy=True))
 
 
 class SecurityEvent(db.Model):

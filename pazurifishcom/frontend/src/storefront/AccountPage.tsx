@@ -14,16 +14,17 @@ import {
 import PazuriBrand from '../components/PazuriBrand/PazuriBrand.jsx'
 import { formatKenyanPhone } from '../lib/phone'
 import {
-  apiUrl,
   customerApi,
   walletApi,
   formatKsh,
   type LoyaltyAccount,
   type WalletAccount,
   type WalletTransaction,
+  type RechargeRequest,
   type Order,
 } from './shared'
 import WalletRechargeSheet from './WalletRechargeSheet'
+import TurnstileWidget from '../components/TurnstileWidget'
 import './AccountPage.css'
 
 export default function AccountPage() {
@@ -34,22 +35,26 @@ export default function AccountPage() {
   const [wallet, setWallet] = useState<WalletAccount | null>(null)
   const [pendingRecharge, setPendingRecharge] = useState(0)
   const [transactions, setTransactions] = useState<WalletTransaction[]>([])
+  const [recharges, setRecharges] = useState<RechargeRequest[]>([])
   const [orders, setOrders] = useState<Order[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [rechargeOpen, setRechargeOpen] = useState(false)
   const [showPinModal, setShowPinModal] = useState(false)
   const [pinMode, setPinMode] = useState<'login' | 'change' | 'forgot'>('login')
-  const [forgotStep, setForgotStep] = useState<'request' | 'confirm'>('request')
+  const [forgotStep, setForgotStep] = useState<'email-request' | 'email-confirm' | 'reset-request' | 'reset-confirm'>('email-request')
+  const [turnstileToken, setTurnstileToken] = useState('')
+  const [flowNotice, setFlowNotice] = useState('')
   const [pinForm, setPinForm] = useState({ phone: '', pin: '', confirmPin: '', newPin: '' })
 
   const loadAccount = useCallback(async (activeToken: string) => {
     setLoading(true)
     setError('')
-    const [meResult, walletResult, ordersResult] = await Promise.allSettled([
+    const [meResult, walletResult, ordersResult, rechargeResult] = await Promise.allSettled([
       customerApi.me(activeToken),
       walletApi.getSummary(activeToken),
       customerApi.orders(activeToken),
+      walletApi.getRechargeHistory(activeToken, 1, 20),
     ])
     if (meResult.status === 'fulfilled') {
       setCustomer(meResult.value.customer)
@@ -63,7 +68,11 @@ export default function AccountPage() {
     if (ordersResult.status === 'fulfilled') {
       setOrders((ordersResult.value.orders || []).slice(0, 3))
     }
+    if (rechargeResult.status === 'fulfilled') {
+      setRecharges(rechargeResult.value.recharges || [])
+    }
     if (meResult.status === 'rejected' && meResult.reason instanceof Error) setError(meResult.reason.message)
+    if (walletResult.status === 'rejected' && walletResult.reason instanceof Error) setError(walletResult.reason.message)
     setLoading(false)
   }, [])
 
@@ -124,17 +133,51 @@ export default function AccountPage() {
     }
   }
 
+  const handleEmailVerificationRequest = async (event: React.FormEvent) => {
+    event.preventDefault()
+    setLoading(true)
+    setError('')
+    setFlowNotice('')
+    try {
+      await customerApi.requestEmailVerification(pinForm.phone || accountPhone, turnstileToken)
+      setTurnstileToken('')
+      setForgotStep('email-confirm')
+      setFlowNotice('If this mobile number has an account email, a verification code was sent to that registered address.')
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Unable to request email verification.')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const handleEmailVerificationConfirm = async (event: React.FormEvent) => {
+    event.preventDefault()
+    setLoading(true)
+    setError('')
+    setFlowNotice('')
+    try {
+      await customerApi.confirmEmailVerification(pinForm.phone || accountPhone, pinForm.pin, turnstileToken)
+      setPinForm((current) => ({ ...current, pin: '' }))
+      setTurnstileToken('')
+      setForgotStep('reset-request')
+      setFlowNotice('Email verified. Request your PIN recovery code to continue.')
+    } catch (confirmError) {
+      setError(confirmError instanceof Error ? confirmError.message : 'Unable to verify the registered email.')
+    } finally {
+      setLoading(false)
+    }
+  }
+
   const handleForgotRequest = async (event: React.FormEvent) => {
     event.preventDefault()
     setLoading(true)
     setError('')
+    setFlowNotice('')
     try {
-      await fetch(apiUrl('customer/pin-reset/request'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phone: pinForm.phone || accountPhone }),
-      })
-      setForgotStep('confirm')
+      await customerApi.requestPinReset(pinForm.phone || accountPhone, turnstileToken)
+      setTurnstileToken('')
+      setForgotStep('reset-confirm')
+      setFlowNotice('If your account is eligible, a recovery code was sent to the registered email address.')
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : 'Unable to request PIN reset.')
     } finally {
@@ -147,13 +190,11 @@ export default function AccountPage() {
     setLoading(true)
     setError('')
     try {
-      await fetch(apiUrl('customer/pin-reset/confirm'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ request_id: 0, code: pinForm.pin, new_pin: pinForm.newPin }),
-      })
+      await customerApi.confirmPinReset(pinForm.phone || accountPhone, pinForm.pin, pinForm.newPin, turnstileToken)
       setShowPinModal(false)
-      setForgotStep('request')
+      setForgotStep('email-request')
+      setFlowNotice('')
+      setTurnstileToken('')
       setPinForm({ phone: '', pin: '', confirmPin: '', newPin: '' })
     } catch (confirmError) {
       setError(confirmError instanceof Error ? confirmError.message : 'Unable to confirm PIN reset.')
@@ -165,30 +206,116 @@ export default function AccountPage() {
   const initiateRecharge = async (amount: number) => {
     if (!token) throw new Error('Sign in to recharge your wallet.')
     const result = await walletApi.initiateMpesaRecharge(token, { phone: accountPhone, amount })
+    const paymentStatus: 'pending' | 'processing' = result.payment.status === 'processing' ? 'processing' : 'pending'
     return {
       rechargeId: result.recharge.id,
-      paymentStatus: result.payment.status as 'pending' | 'processing' | 'completed' | 'failed' | 'cancelled',
+      paymentStatus,
     }
   }
 
-  const pollRecharge = async (rechargeId: number): Promise<'pending' | 'processing' | 'completed' | 'awaiting_verification' | 'verified_and_credited' | 'failed' | 'cancelled'> => {
+  const pollRecharge = async (rechargeId: number): Promise<'pending' | 'processing' | 'verified_and_credited' | 'failed' | 'cancelled'> => {
     if (!token) throw new Error('Your account session expired.')
     const result = await walletApi.getRechargeStatus(token, rechargeId)
+    if (result.wallet) setWallet(result.wallet)
     const rechargeStatus = result.recharge.status
     const paymentStatus = (result.payment?.status || 'pending') as 'pending' | 'processing' | 'completed' | 'failed' | 'cancelled'
 
-    // Map recharge status to UI payment status
-    if (rechargeStatus === 'verified_and_credited') return 'completed'
-    if (rechargeStatus === 'awaiting_verification') return 'completed' // Payment done, show completed but wallet updates on refresh
-    if (rechargeStatus === 'rejected') return 'failed'
-    if (rechargeStatus === 'pending') return paymentStatus // Still waiting for payment
-    if (rechargeStatus === 'cancelled' || rechargeStatus === 'expired') return 'failed'
+    if (rechargeStatus === 'verified_and_credited' || rechargeStatus === 'approved') return 'verified_and_credited'
+    if (['rejected', 'failed', 'cancelled', 'expired', 'payment_mismatch'].includes(rechargeStatus)) return 'failed'
+    if (paymentStatus === 'failed') return 'failed'
+    if (paymentStatus === 'cancelled') return 'cancelled'
+    if (paymentStatus === 'completed') return 'processing'
     return paymentStatus
   }
 
-  const refreshWallet = async () => {
-    if (token) await loadAccount(token)
-  }
+  const refreshWallet = useCallback(async () => {
+    if (!token) return
+    const [walletResult, rechargeResult] = await Promise.allSettled([
+      walletApi.getSummary(token),
+      walletApi.getRechargeHistory(token, 1, 20),
+    ])
+    if (walletResult.status === 'fulfilled') {
+      setWallet(walletResult.value.wallet)
+      setTransactions(walletResult.value.transactions || [])
+      setPendingRecharge(Number(walletResult.value.pending_recharge ?? walletResult.value.totals?.pending_recharge ?? 0))
+    } else {
+      setError(walletResult.reason instanceof Error ? walletResult.reason.message : 'Unable to refresh your wallet.')
+    }
+    if (rechargeResult.status === 'fulfilled') {
+      setRecharges(rechargeResult.value.recharges || [])
+    } else {
+      setError(rechargeResult.reason instanceof Error ? rechargeResult.reason.message : 'Unable to refresh recharge history.')
+    }
+  }, [token])
+
+  const renderForgotPinFlow = () => (
+    <>
+      {flowNotice && <p className="account-flow-notice" role="status">{flowNotice}</p>}
+      {forgotStep === 'email-request' && (
+        <form onSubmit={handleEmailVerificationRequest}>
+          {!accountPhone && (
+            <>
+              <label htmlFor="account-forgot-phone">Phone Number</label>
+              <input id="account-forgot-phone" type="tel" inputMode="tel" autoComplete="tel" value={pinForm.phone} onChange={(event) => setPinForm({ ...pinForm, phone: event.target.value })} required />
+            </>
+          )}
+          {accountPhone && <p>First verify the email registered to {formatPhone(accountPhone)}.</p>}
+          <TurnstileWidget key="email-verification-request" onToken={setTurnstileToken} action="email_verification" />
+          <button type="submit" disabled={loading}>Send Email Verification Code</button>
+        </form>
+      )}
+      {forgotStep === 'email-confirm' && (
+        <form onSubmit={handleEmailVerificationConfirm}>
+          <p>Enter the six-digit code sent to your registered email address.</p>
+          {!accountPhone && (
+            <>
+              <label htmlFor="verify-email-phone">Phone Number</label>
+              <input id="verify-email-phone" type="tel" inputMode="tel" autoComplete="tel" value={pinForm.phone} onChange={(event) => setPinForm({ ...pinForm, phone: event.target.value })} required />
+            </>
+          )}
+          <label htmlFor="verify-email-code">Email verification code</label>
+          <input id="verify-email-code" inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={pinForm.pin} onChange={(event) => setPinForm({ ...pinForm, pin: event.target.value.replace(/\D/g, '').slice(0, 6) })} required />
+          <TurnstileWidget key="email-verification-confirm" onToken={setTurnstileToken} action="email_verification_confirm" />
+          <button type="submit" disabled={loading}>Verify Email</button>
+        </form>
+      )}
+      {forgotStep === 'reset-request' && (
+        <form onSubmit={handleForgotRequest}>
+          <p>Request a PIN recovery code for {formatPhone(pinForm.phone || accountPhone)}. It will be sent only to your verified registered email address.</p>
+          {!accountPhone && (
+            <>
+              <label htmlFor="reset-request-phone">Phone Number</label>
+              <input id="reset-request-phone" type="tel" inputMode="tel" autoComplete="tel" value={pinForm.phone} onChange={(event) => setPinForm({ ...pinForm, phone: event.target.value })} required />
+            </>
+          )}
+          <TurnstileWidget key="pin-reset-request" onToken={setTurnstileToken} action="pin_reset" />
+          <button type="submit" disabled={loading}>Request PIN Recovery Code</button>
+        </form>
+      )}
+      {forgotStep === 'reset-confirm' && (
+        <form onSubmit={handleForgotConfirm}>
+          {!accountPhone && (
+            <>
+              <label htmlFor="reset-confirm-phone">Phone Number</label>
+              <input id="reset-confirm-phone" type="tel" inputMode="tel" autoComplete="tel" value={pinForm.phone} onChange={(event) => setPinForm({ ...pinForm, phone: event.target.value })} required />
+            </>
+          )}
+          <label htmlFor="reset-code">Reset code</label>
+          <input id="reset-code" inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={pinForm.pin} onChange={(event) => setPinForm({ ...pinForm, pin: event.target.value.replace(/\D/g, '').slice(0, 6) })} required />
+          <label htmlFor="reset-new-pin">New PIN</label>
+          <input id="reset-new-pin" type="password" inputMode="numeric" autoComplete="new-password" maxLength={4} value={pinForm.newPin} onChange={(event) => setPinForm({ ...pinForm, newPin: event.target.value.replace(/\D/g, '').slice(0, 4) })} required />
+          <TurnstileWidget key="pin-reset-confirm" onToken={setTurnstileToken} action="pin_reset_confirm" />
+          <button type="submit" disabled={loading}>Confirm PIN Reset</button>
+        </form>
+      )}
+    </>
+  )
+
+  useEffect(() => {
+    if (!token) return
+    const interval = window.setInterval(() => { void refreshWallet() }, 15000)
+    return () => window.clearInterval(interval)
+  }, [refreshWallet, token])
 
   if (!token) {
     return (
@@ -213,11 +340,7 @@ export default function AccountPage() {
               <h2 id="account-pin-title">{pinMode === 'forgot' ? 'Forgot your PIN' : 'Welcome back'}</h2>
               {error && <p className="wallet-sheet-error" role="alert">{error}</p>}
               {pinMode === 'forgot' ? (
-                <form onSubmit={handleForgotRequest}>
-                  <label htmlFor="account-forgot-phone">Phone Number</label>
-                  <input id="account-forgot-phone" type="tel" inputMode="numeric" value={pinForm.phone} onChange={(event) => setPinForm({ ...pinForm, phone: event.target.value })} />
-                  <button type="submit" disabled={loading}>Request Reset Code</button>
-                </form>
+                renderForgotPinFlow()
               ) : (
                 <form onSubmit={handleLogin}>
                   <label htmlFor="account-login-phone">Phone Number</label>
@@ -225,7 +348,13 @@ export default function AccountPage() {
                   <label htmlFor="account-login-pin">4-Digit PIN</label>
                   <input id="account-login-pin" type="password" inputMode="numeric" maxLength={4} value={pinForm.pin} onChange={(event) => setPinForm({ ...pinForm, pin: event.target.value.replace(/\D/g, '').slice(0, 4) })} />
                   <button type="submit" disabled={loading}>Log in</button>
-                  <Link to="#" onClick={(event) => { event.preventDefault(); setPinMode('forgot'); setForgotStep('request') }}>Forgot your PIN?</Link>
+                  <Link to="#" onClick={(event) => {
+                    event.preventDefault()
+                    setError('')
+                    setFlowNotice('')
+                    setPinMode('forgot')
+                    setForgotStep('email-request')
+                  }}>Forgot your PIN?</Link>
                 </form>
               )}
             </section>
@@ -294,7 +423,7 @@ export default function AccountPage() {
               <h3>Wallet Activity</h3>
               <button type="button" onClick={() => navigate('/account')}>View all <ChevronRight size={14} /></button>
             </div>
-            {transactions.length === 0 ? (
+            {transactions.length === 0 && recharges.length === 0 ? (
               <div className="account-empty-state">
                 <span className="account-empty-icon"><WalletCards size={28} /></span>
                 <strong>No wallet activity yet</strong>
@@ -321,6 +450,24 @@ export default function AccountPage() {
                       <span className={`numeric-text ${transaction.amount >= 0 ? 'is-positive is-credit' : 'is-negative is-debit'}`}>
                         {transaction.amount >= 0 ? '+' : ''}{formatKsh(transaction.amount)}
                       </span>
+                    </div>
+                  )
+                })}
+                {recharges.slice(0, 4).map((recharge) => {
+                  const status = recharge.recharge_status || recharge.status
+                  const statusLabel = ['approved', 'verified_and_credited'].includes(status)
+                    ? 'Approved'
+                    : ['failed', 'cancelled', 'expired', 'payment_mismatch', 'rejected'].includes(status)
+                      ? 'Failed'
+                      : 'Pending'
+                  return (
+                    <div className="account-activity-row" key={`recharge-${recharge.id}`}>
+                      <div>
+                        <strong>Recharge · {statusLabel}</strong>
+                        <small>{recharge.transaction_reference || recharge.payment_reference}</small>
+                        <small>{formatOrderDate(recharge.created_at)}</small>
+                      </div>
+                      <span className="numeric-text is-positive is-credit">{formatKsh(recharge.amount)}</span>
                     </div>
                   )
                 })}
@@ -373,7 +520,7 @@ export default function AccountPage() {
           </div>
           <div className="account-security-actions">
             <button type="button" onClick={() => { setPinMode('change'); setShowPinModal(true) }}>Change PIN</button>
-            <button type="button" onClick={() => { setPinMode('forgot'); setForgotStep('request'); setShowPinModal(true) }}>Forgot PIN</button>
+            <button type="button" onClick={() => { setError(''); setFlowNotice(''); setPinMode('forgot'); setForgotStep('email-request'); setShowPinModal(true) }}>Forgot PIN</button>
             <button type="button" onClick={() => navigate('/loyalty')}>Reward Points</button>
           </div>
         </section>
@@ -393,20 +540,7 @@ export default function AccountPage() {
                 <input id="new-pin" type="password" inputMode="numeric" maxLength={4} value={pinForm.newPin} onChange={(event) => setPinForm({ ...pinForm, newPin: event.target.value.replace(/\D/g, '').slice(0, 4) })} />
                 <button type="submit" disabled={loading}>Change PIN</button>
               </form>
-            ) : forgotStep === 'request' ? (
-              <form onSubmit={handleForgotRequest}>
-                <p>Request a PIN reset for {formatPhone(accountPhone)}.</p>
-                <button type="submit" disabled={loading}>Request Reset Code</button>
-              </form>
-            ) : (
-              <form onSubmit={handleForgotConfirm}>
-                <label htmlFor="reset-code">Reset code</label>
-                <input id="reset-code" inputMode="numeric" maxLength={6} value={pinForm.pin} onChange={(event) => setPinForm({ ...pinForm, pin: event.target.value.replace(/\D/g, '').slice(0, 6) })} />
-                <label htmlFor="reset-new-pin">New PIN</label>
-                <input id="reset-new-pin" type="password" inputMode="numeric" maxLength={4} value={pinForm.newPin} onChange={(event) => setPinForm({ ...pinForm, newPin: event.target.value.replace(/\D/g, '').slice(0, 4) })} />
-                <button type="submit" disabled={loading}>Confirm Reset</button>
-              </form>
-            )}
+            ) : renderForgotPinFlow()}
           </section>
         </div>
       )}

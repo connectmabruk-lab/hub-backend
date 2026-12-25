@@ -3,7 +3,6 @@ import { Home, Minus, Plus, X, RotateCcw, ShoppingCart } from 'lucide-react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import PazuriBrand from '../components/PazuriBrand/PazuriBrand.jsx'
 import {
-  DEFAULT_SHOP_CATEGORIES,
   FALLBACK_PRODUCT_IMAGE,
   formatKsh,
   getProductPricing,
@@ -18,7 +17,6 @@ import {
   type CartItem,
   type HomepageCategory,
   type Product,
-  normalizeCategoryName,
 } from './shared'
 import { Button, Input, Select, Badge, LoadingState, EmptyState, Modal, ConfirmDialog, ProductCatalogSection } from '../components/SharedComponents'
 
@@ -40,11 +38,10 @@ export default function CategoryShopPage() {
   const resolvedCategorySlug = categorySlug ? (LEGACY_CATEGORY_SLUGS[categorySlug] || categorySlug) : undefined
   const navigate = useNavigate()
   const [products, setProducts] = useState<Product[]>([])
-  const [categories, setCategories] = useState<HomepageCategory[]>(DEFAULT_SHOP_CATEGORIES)
+  const [categories, setCategories] = useState<HomepageCategory[]>([])
   const [categoryId, setCategoryId] = useState<number | null>(null)
   const [categoryName, setCategoryName] = useState(() =>
-    DEFAULT_SHOP_CATEGORIES.find((category) => categorySlugFor(category.name) === resolvedCategorySlug)?.name
-      || (resolvedCategorySlug ? resolvedCategorySlug.split('-').map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(' ') : 'Shop'),
+    resolvedCategorySlug ? resolvedCategorySlug.split('-').map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(' ') : 'Shop',
   )
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -126,6 +123,7 @@ export default function CategoryShopPage() {
 
   useEffect(() => {
     let active = true
+    const controller = new AbortController()
     const load = async () => {
       await loadProducts(1, false, () => active)
     }
@@ -133,6 +131,7 @@ export default function CategoryShopPage() {
     void load()
     return () => {
       active = false
+      controller.abort()
     }
   }, [resolvedCategorySlug, retryCount])
 
@@ -149,20 +148,36 @@ export default function CategoryShopPage() {
   }, [])
 
   const addToCart = (product: Product) => {
-    const stock = Number(product.stock_quantity ?? 0)
-    const currentQuantity = cart.find((item) => item.id === product.id)?.quantity ?? 0
+    const variation = (product.variations || []).find((item) => item.id === product.variation_id && item.is_active)
+      || (product.variations || []).find((item) => item.is_active && item.is_default)
+      || (product.variations || []).find((item) => item.is_active)
+    const stock = Number(variation?.stock_quantity ?? product.stock_quantity ?? 0)
+    const variationId = variation?.id
+    const currentQuantity = cart.find((item) => item.id === product.id && item.variation_id === variationId)?.quantity ?? 0
     if (product.is_available === false || stock <= 0 || currentQuantity >= stock) return
 
-    const existing = cart.find((item) => item.id === product.id)
+    const existing = cart.find((item) => item.id === product.id && item.variation_id === variationId)
+    const price = Number(variation?.selling_price ?? getProductPricing(product).price)
     const nextCart = existing
-      ? cart.map((item) => item.id === product.id ? { ...item, quantity: item.quantity + 1 } : item)
-      : [...cart, { ...product, quantity: 1, price: getProductPricing(product).price, image: localImage(product.image_url || product.image) }]
+      ? cart.map((item) => item.id === product.id && item.variation_id === variationId ? { ...item, quantity: item.quantity + 1 } : item)
+      : [...cart, {
+        ...product,
+        quantity: 1,
+        price,
+        selling_price: price,
+        stock_quantity: stock,
+        variation_id: variationId,
+        variation_name: variation?.size_label || variation?.name,
+        image: localImage(product.image_url || product.image),
+      }]
     writeCartItems(nextCart)
     setCart(nextCart)
     navigate('/cart')
   }
 
-  const cartTotal = cart.reduce((total, item) => total + getProductPricing(item).price * item.quantity, 0)
+  const cartTotal = cart.reduce((total, item) => total + (item.variation_id
+    ? Number(item.selling_price ?? item.price ?? 0)
+    : getProductPricing(item).price) * item.quantity, 0)
   const cartItemCount = cart.reduce((total, item) => total + item.quantity, 0)
 
   const updateQuantity = (productId: number, delta: number) => {
@@ -177,17 +192,17 @@ export default function CategoryShopPage() {
 
   const removeFromCart = (productId: number) => setCart((current) => current.filter((item) => item.id !== productId))
 
-  const normalizedCategoryName = normalizeCategoryName(categoryName)
+  const normalizedCategoryName = String(categoryName || '').trim()
 
   // Get all unique categories from products for the filter tabs
-  const allCategories = ['All Products', ...Array.from(new Set(products.map(p => normalizeCategoryName(p.category))))]
+  const allCategories = ['All Products', ...Array.from(new Set(products.map(p => String(p.category || '').trim()).filter(Boolean)))]
 
   // Apply filters
   const filteredProducts = products.filter((product) => {
     if (!resolvedCategorySlug) return true
     const belongsToCategory = (
       (categoryId !== null && product.category_id === categoryId)
-      || normalizeCategoryName(product.category).toLowerCase() === normalizedCategoryName.toLowerCase()
+      || String(product.category || '').trim().toLowerCase() === normalizedCategoryName.toLowerCase()
     )
     if (!belongsToCategory) return false
     return true

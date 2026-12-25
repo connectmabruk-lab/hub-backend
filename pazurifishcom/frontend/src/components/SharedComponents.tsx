@@ -55,6 +55,7 @@ export const ProductCatalogSection: FC<ProductCatalogSectionProps> = ({
 }) => {
   const [activeCategory, setActiveCategory] = useState(categories[0] || 'All Products')
   const [sortBy, setSortBy] = useState(defaultSort)
+  const [selectedVariations, setSelectedVariations] = useState<Record<number, number>>({})
 
   const visibleProducts = useMemo(() => {
     const filtered =
@@ -167,6 +168,13 @@ export const ProductCatalogSection: FC<ProductCatalogSectionProps> = ({
             const hasDiscount = Number.isFinite(discountPrice) && discountPrice > 0 && discountPrice < listedPrice
             const currentPrice = hasDiscount ? discountPrice : listedPrice
             const originalPrice = hasDiscount ? listedPrice : undefined
+            const activeVariations = (item.variations || []).filter((variation) => variation.is_active)
+            const selectedVariationId = selectedVariations[item.id]
+              ?? activeVariations.find((variation) => variation.is_default)?.id
+              ?? activeVariations[0]?.id
+            const selectedVariation = activeVariations.find((variation) => variation.id === selectedVariationId)
+            const displayPrice = selectedVariation ? Number(selectedVariation.selling_price) : currentPrice
+            const displayStock = selectedVariation ? Number(selectedVariation.stock_quantity) : Number(item.stock_quantity ?? 0)
 
             return (
               <article key={item.id} className="product-catalog-card">
@@ -220,16 +228,44 @@ export const ProductCatalogSection: FC<ProductCatalogSectionProps> = ({
                     </>
                   ) : (
                     <span className="product-catalog-price">
-                      KSh {currentPrice.toLocaleString()}
+                      KSh {displayPrice.toLocaleString()}
                     </span>
                   )}
                 </div>
 
+                {activeVariations.length > 0 && (
+                  <label className="product-catalog-weight">
+                    <span>Weight</span>
+                    <select
+                      value={selectedVariationId ?? ''}
+                      onChange={(event) => setSelectedVariations((current) => ({
+                        ...current,
+                        [item.id]: Number(event.target.value),
+                      }))}
+                    >
+                      {activeVariations.map((variation) => (
+                        <option key={variation.id} value={variation.id}>
+                          {variation.size_label || variation.name} · KSh {Number(variation.selling_price).toLocaleString()}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
                 <button
                   type="button"
                   className="product-catalog-add-btn"
-                  onClick={() => onAddToCart(item)}
-                  disabled={item.is_available === false || Number(item.stock_quantity ?? 0) <= 0}
+                  onClick={() => onAddToCart(selectedVariation
+                    ? {
+                      ...item,
+                      price: Number(selectedVariation.selling_price),
+                      selling_price: Number(selectedVariation.selling_price),
+                      stock_quantity: displayStock,
+                      variation_id: selectedVariation.id,
+                      variation_name: selectedVariation.size_label || selectedVariation.name,
+                    }
+                    : item)}
+                  disabled={item.is_available === false || displayStock <= 0}
                 >
                   Add to Cart
                 </button>

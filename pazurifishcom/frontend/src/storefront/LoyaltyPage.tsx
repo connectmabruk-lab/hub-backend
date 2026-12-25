@@ -10,6 +10,7 @@ import { formatKenyanPhone } from '../lib/phone'
 type LoyaltyReward = LoyaltyRewardProduct & { eligible: boolean }
 import { Button, Input, Badge, Modal, LoadingState, EmptyState, PageHeader, Card, Section, Table } from '../components/SharedComponents'
 import PazuriBrand from '../components/PazuriBrand/PazuriBrand.jsx'
+import TurnstileWidget from '../components/TurnstileWidget'
 import './LoyaltyPage.css'
 import './AccountPage.css'
 
@@ -50,6 +51,7 @@ export default function LoyaltyPage() {
   const [pinForm, setPinForm] = useState({ fullName: '', email: '', phone: '', pin: '', confirmPin: '' })
   const [showPin, setShowPin] = useState(false)
   const [privacyAccepted, setPrivacyAccepted] = useState(false)
+  const [turnstileToken, setTurnstileToken] = useState('')
   const [balanceVisible, setBalanceVisible] = useState(true)
   const [redeeming, setRedeeming] = useState<Set<number>>(new Set())
 
@@ -137,6 +139,7 @@ export default function LoyaltyPage() {
         '',
         privacyAccepted,
         pinForm.email,
+        turnstileToken,
       )
       localStorage.setItem('pazuri-loyalty-token', newToken)
       setToken(newToken)
@@ -481,6 +484,7 @@ export default function LoyaltyPage() {
                 <input type="checkbox" required checked={privacyAccepted} onChange={(event) => setPrivacyAccepted(event.target.checked)} />
                 <span>By registering, I agree to the <Link to="/terms-and-conditions">Terms &amp; Conditions</Link> and <Link to="/privacy-policy">Privacy Policy</Link>.</span>
               </label>
+              <TurnstileWidget onToken={setTurnstileToken} action="register" />
               <Button type="submit" className="w-full mt-4" size="lg" loading={loading}>
                 <Plus size={20} /> Create Account
               </Button>

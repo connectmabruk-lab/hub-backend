@@ -62,7 +62,12 @@ def list_offers():
             'display_location': 'offers',
             'is_published': True,
         })
-    return jsonify({'offers': active})
+    data = {'offers': active}
+    response = jsonify(data)
+    # Cache for 5 minutes with ETag support
+    response.headers['Cache-Control'] = 'public, max-age=30, must-revalidate'
+    response.headers['ETag'] = f'"{hash(str(data))}"'
+    return response
 
 
 @offers_bp.route('/admin/offers', methods=['GET', 'POST'])

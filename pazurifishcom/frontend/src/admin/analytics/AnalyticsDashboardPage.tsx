@@ -23,6 +23,12 @@ export default function AnalyticsDashboardPage() {
   const [notice, setNotice] = useState('')
   const [overview, setOverview] = useState<any>(null)
   const [visitorCount, setVisitorCount] = useState(0)
+  const [customerActivity, setCustomerActivity] = useState<any[]>([])
+  const [customerActivityLoading, setCustomerActivityLoading] = useState(true)
+  const [customerActivityError, setCustomerActivityError] = useState('')
+  const [customerSearch, setCustomerSearch] = useState('')
+  const [customerPage, setCustomerPage] = useState(1)
+  const [customerPages, setCustomerPages] = useState(1)
 
   useEffect(() => {
     const token = localStorage.getItem('pazuri-admin-token') || ''
@@ -37,6 +43,28 @@ export default function AnalyticsDashboardPage() {
       })
       .catch(() => setOverview(null))
   }, [])
+
+  useEffect(() => {
+    const token = localStorage.getItem('pazuri-admin-token') || ''
+    setCustomerActivityLoading(true)
+    setCustomerActivityError('')
+    const params = new URLSearchParams({ page: String(customerPage), per_page: '20', search: customerSearch })
+    void fetch(apiUrl(`admin/analytics/customer-activity?${params.toString()}`), {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: 'no-store',
+    })
+      .then(async (response) => {
+        const payload = await response.json().catch(() => ({}))
+        if (!response.ok) throw new Error(payload.error || 'Unable to load customer activity.')
+        setCustomerActivity(Array.isArray(payload.customers) ? payload.customers : [])
+        setCustomerPages(Number(payload.pages || 1))
+      })
+      .catch((error) => {
+        setCustomerActivity([])
+        setCustomerActivityError(error instanceof Error ? error.message : 'Unable to load customer activity.')
+      })
+      .finally(() => setCustomerActivityLoading(false))
+  }, [customerPage, customerSearch])
 
   const showNotice = (message: string) => {
     setNotice(message)
@@ -102,8 +130,84 @@ export default function AnalyticsDashboardPage() {
             />
             <CustomersByLocationCard timeframe={timeframe} onTimeframeChange={setTimeframe} visitorCount={visitorCount} />
           </div>
+
+          <section className="analytics-panel analytics-customer-activity" aria-labelledby="customer-activity-title">
+            <div className="analytics-panel-heading">
+              <div className="analytics-panel-title-group">
+                <div>
+                  <h2 id="customer-activity-title">CUSTOMER ACTIVITY &amp; REGISTRATION ANALYTICS</h2>
+                  <p>Verified customer registrations and account activity.</p>
+                </div>
+              </div>
+              <input
+                className="analytics-customer-search"
+                type="search"
+                value={customerSearch}
+                placeholder="Search customers"
+                onChange={(event) => {
+                  setCustomerPage(1)
+                  setCustomerSearch(event.target.value)
+                }}
+              />
+            </div>
+            {customerActivityLoading ? (
+              <p className="analytics-table-note" role="status">Loading customer activity…</p>
+            ) : customerActivityError ? (
+              <p className="analytics-table-note" role="alert">{customerActivityError}</p>
+            ) : (
+              <>
+                <div className="analytics-table-scroll">
+                  <table className="analytics-data-table analytics-customer-table">
+                    <thead>
+                      <tr>
+                        <th>Customer Name</th>
+                        <th>Phone Number</th>
+                        <th>Email Address</th>
+                        <th>Registration Date</th>
+                        <th>First-Time Signup</th>
+                        <th>Prepaid Account</th>
+                        <th>Loyalty Account</th>
+                        <th>Total Login Count</th>
+                        <th>Last Login</th>
+                        <th>Total Checkout Visits</th>
+                        <th>Total Orders</th>
+                        <th>Last Activity</th>
+                        <th>Account Status</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {customerActivity.length === 0 ? (
+                        <tr><td colSpan={13}>No customer activity found.</td></tr>
+                      ) : customerActivity.map((customer) => (
+                        <tr key={customer.customer_id}>
+                          <td>{customer.customer_name}</td>
+                          <td>{customer.phone}</td>
+                          <td>{customer.email || '—'}</td>
+                          <td>{customer.registration_date ? new Date(customer.registration_date).toLocaleString() : '—'}</td>
+                          <td>{customer.first_time_signup ? 'YES' : 'NO'}</td>
+                          <td>{customer.prepaid_account ? 'YES' : 'NO'}</td>
+                          <td>{customer.loyalty_account ? 'YES' : 'NO'}</td>
+                          <td>{customer.total_login_count}</td>
+                          <td>{customer.last_login ? new Date(customer.last_login).toLocaleString() : '—'}</td>
+                          <td>{customer.total_checkout_visits}</td>
+                          <td>{customer.total_orders}</td>
+                          <td>{customer.last_activity ? new Date(customer.last_activity).toLocaleString() : '—'}</td>
+                          <td>{customer.account_status}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="analytics-customer-pagination">
+                  <button type="button" disabled={customerPage <= 1} onClick={() => setCustomerPage((page) => Math.max(1, page - 1))}>Previous</button>
+                  <span>Page {customerPage} of {customerPages}</span>
+                  <button type="button" disabled={customerPage >= customerPages} onClick={() => setCustomerPage((page) => Math.min(customerPages, page + 1))}>Next</button>
+                </div>
+              </>
+            )}
+          </section>
           <footer className="analytics-page-footer">
-            <span>Analytics preview · Sample data</span>
+            <span>Verified database analytics</span>
             <button type="button" onClick={() => showNotice(`Date range: ${timeframeOptions.find((option) => option.value === timeframe)?.label ?? 'This month'}`)}>
               View report details <ArrowRight size={13} aria-hidden="true" />
             </button>

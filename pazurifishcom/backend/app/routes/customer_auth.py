@@ -1,14 +1,25 @@
 import re
 import secrets
 from datetime import datetime, timedelta
+from uuid import uuid4
 from flask import Blueprint, jsonify, request
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload
 from werkzeug.security import check_password_hash, generate_password_hash
 
+from app.email_service import ResendEmailError, get_resend_service
 from app.extensions import db
+from app.extensions import limiter
+from app.rate_limiting import (
+    email_identity_key,
+    phone_identity_key,
+    token_or_phone_identity_key,
+)
+from app.security import turnstile_required
 from app.models import (
     Customer,
+    CustomerActivityEvent,
+    CustomerEmailVerification,
     LegalAcceptance,
     LoyaltyAccount,
     LoyaltySettings,
@@ -18,6 +29,8 @@ from app.models import (
 from app.phone_numbers import normalize_kenyan_phone
 from app.routes.legal import PRIVACY_VERSION, TERMS_VERSION, _session_hash
 from app.pin_security import (
+    EMAIL_VERIFICATION_MAX_ATTEMPTS,
+    EMAIL_VERIFICATION_TTL_MINUTES,
     RESET_CODE_TTL_MINUTES,
     RESET_MAX_ATTEMPTS,
     find_customer_by_phone,
@@ -27,13 +40,28 @@ from app.pin_security import (
     normalize_phone,
     phone_matches,
     generate_reset_code,
-    rate_limit_confirm,
-    rate_limit_reset_request,
     verify_pin,
     verify_reset_code,
 )
 
 customer_auth_bp = Blueprint('customer_auth', __name__, url_prefix='/api/customer')
+
+
+def record_customer_activity(customer, event_type, event_key=None, session_id=None, order_id=None, success=True):
+    if event_key:
+        existing = CustomerActivityEvent.query.filter_by(event_key=event_key).first()
+        if existing is not None:
+            return existing
+    event = CustomerActivityEvent(
+        customer_id=customer.id,
+        event_type=event_type,
+        event_key=event_key,
+        session_id=session_id,
+        order_id=order_id,
+        success=bool(success),
+    )
+    db.session.add(event)
+    return event
 
 
 def validate_pin(pin: str) -> bool:
@@ -47,13 +75,31 @@ def get_customer_from_token(token: str):
 
 
 @customer_auth_bp.post('/register')
+@limiter.limit("5 per 15 minutes", escalate=True, scope='customer-register-ip')
+@limiter.limit(
+    '5 per day',
+    key_func=phone_identity_key,
+    escalate=True,
+    scope='customer-register-phone',
+)
+@limiter.limit(
+    '5 per day',
+    key_func=email_identity_key,
+    escalate=True,
+    scope='customer-register-email',
+)
 def register_customer():
     payload = request.get_json(silent=True) or {}
-    full_name = (payload.get('full_name') or payload.get('name') or '').strip()
+    full_name = str(payload.get('full_name') or payload.get('name') or '').strip()[:200]
     phone = normalize_kenyan_phone(payload.get('phone') or '')
-    email = str(payload.get('email') or '').strip()
+    email = str(payload.get('email') or '').strip().lower()[:200]
     pin = (payload.get('pin') or '').strip()
     confirm_pin = (payload.get('confirm_pin') or '').strip()
+    turnstile_ok, turnstile_message = turnstile_required(payload)
+    if not turnstile_ok:
+        log_security_event('customer_registration_turnstile_failed', phone, False, details=turnstile_message)
+        db.session.commit()
+        return jsonify({'error': turnstile_message}), 403
 
     if not all([full_name, phone, pin]):
         return jsonify({'error': 'full_name, phone, and pin are required'}), 400
@@ -61,6 +107,10 @@ def register_customer():
         return jsonify({'error': 'Enter a valid Kenyan mobile number.'}), 400
     if email and not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', email):
         return jsonify({'error': 'Enter a valid email address.'}), 400
+    if email:
+        existing_email = Customer.query.filter(db.func.lower(Customer.email) == email).first()
+        if existing_email:
+            return jsonify({'error': 'An account with this email already exists'}), 409
 
     if not validate_pin(pin):
         return jsonify({'error': 'PIN must be exactly 4 digits'}), 400
@@ -80,6 +130,11 @@ def register_customer():
         token = secrets.token_urlsafe(32)
         existing.auth_token = token
         existing.updated_at = datetime.utcnow()
+        record_customer_activity(
+            existing,
+            'login',
+            event_key=f'login:{existing.id}:{token}',
+        )
         db.session.commit()
         loyalty_account = LoyaltyAccount.query.filter_by(customer_id=existing.id).first()
         if loyalty_account is None:
@@ -142,6 +197,11 @@ def register_customer():
                 total_redeemed=0,
             )
             db.session.add(loyalty_account)
+        record_customer_activity(
+            customer,
+            'registration',
+            event_key=f'registration:{customer.id}',
+        )
         db.session.commit()
     except IntegrityError:
         db.session.rollback()
@@ -159,6 +219,13 @@ def register_customer():
 
 
 @customer_auth_bp.post('/login')
+@limiter.limit("10 per minute")
+@limiter.limit(
+    '5 per 15 minutes',
+    key_func=phone_identity_key,
+    escalate=True,
+    scope='customer-login-phone',
+)
 def login_customer():
     payload = request.get_json(silent=True) or {}
     phone = normalize_kenyan_phone(payload.get('phone') or '')
@@ -188,6 +255,11 @@ def login_customer():
     token = secrets.token_urlsafe(32)
     customer.auth_token = token
     customer.updated_at = datetime.utcnow()
+    record_customer_activity(
+        customer,
+        'login',
+        event_key=f'login:{customer.id}:{token}',
+    )
     db.session.commit()
 
     loyalty_account = LoyaltyAccount.query.filter_by(customer_id=customer.id).first()
@@ -197,6 +269,35 @@ def login_customer():
         'customer': customer.to_dict(),
         'loyalty': loyalty_account.to_dict() if loyalty_account else None,
     }), 200
+
+
+@customer_auth_bp.post('/checkout/start')
+@limiter.limit('30 per minute', scope='checkout-start-ip')
+@limiter.limit(
+    '20 per minute',
+    key_func=token_or_phone_identity_key,
+    scope='checkout-start-customer',
+)
+def start_checkout_visit():
+    auth_header = request.headers.get('Authorization', '')
+    if not auth_header.startswith('Bearer '):
+        return jsonify({'error': 'Unauthorized'}), 401
+    token = auth_header.split(' ', 1)[1].strip()
+    customer = get_customer_from_token(token)
+    if customer is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    payload = request.get_json(silent=True) or {}
+    session_id = str(payload.get('session_id') or '').strip()[:120]
+    event_key = f"checkout-start:{customer.id}:{session_id}" if session_id else f"checkout-start:{customer.id}:{uuid4().hex}"
+    record_customer_activity(
+        customer,
+        'checkout_start',
+        event_key=event_key,
+        session_id=session_id or None,
+    )
+    db.session.commit()
+    return jsonify({'tracked': True}), 201
 
 
 @customer_auth_bp.post('/change-pin')
@@ -286,17 +387,177 @@ def get_customer_orders():
     } for order in orders]}), 200
 
 
-@customer_auth_bp.post('/pin-reset/request')
-def request_pin_reset():
+@customer_auth_bp.post('/email-verification/request')
+@limiter.limit('3 per hour')
+@limiter.limit(
+    '3 per hour',
+    key_func=phone_identity_key,
+    escalate=True,
+    scope='email-verification-request-phone',
+)
+def request_customer_email_verification():
     payload = request.get_json(silent=True) or {}
     phone = normalize_kenyan_phone(payload.get('phone') or '')
+    turnstile_ok, turnstile_message = turnstile_required(payload, 'email_verification')
+    if not turnstile_ok:
+        log_security_event('customer_email_verification_turnstile_failed', phone, False, details=turnstile_message)
+        db.session.commit()
+        return jsonify({'error': turnstile_message}), 403
     if not phone:
         return jsonify({'error': 'Enter a valid Kenyan mobile number.'}), 400
 
-    allowed, message = rate_limit_reset_request(phone)
-    if not allowed:
-        log_security_event('pin_reset_rate_limited', phone, False, details=message)
-        return jsonify({'error': message}), 429
+    customer = find_customer_by_phone(phone)
+    generic_message = 'If an account is associated with this number, an email verification code has been prepared.'
+    if customer is None or not customer.is_active or not (customer.email or '').strip():
+        log_security_event('customer_email_verification_requested', phone, False, details='No active account with a registered email')
+        db.session.commit()
+        return jsonify({'message': generic_message}), 202
+
+    code = generate_reset_code()
+    now = datetime.utcnow()
+    verification = CustomerEmailVerification(
+        customer_id=customer.id,
+        email=customer.email.strip().lower(),
+        code_hash=hash_reset_code(code),
+        status='issuing',
+        expires_at=now + timedelta(minutes=EMAIL_VERIFICATION_TTL_MINUTES),
+    )
+    db.session.add(verification)
+    db.session.commit()
+
+    try:
+        email_result = get_resend_service().send_customer_email_verification(
+            customer_email=customer.email.strip(),
+            customer_name=customer.full_name,
+            verification_code=code,
+            expires_at=verification.expires_at,
+        )
+    except ResendEmailError:
+        verification.status = 'rejected'
+        verification.failure_reason = 'Verification email was not accepted by the email provider.'
+        log_security_event(
+            'customer_email_verification_email_failed',
+            customer.phone,
+            False,
+            customer_id=customer.id,
+            details=f'Request {verification.id}; provider did not accept the message',
+        )
+        db.session.commit()
+        return jsonify({'message': generic_message}), 202
+
+    verification.status = 'pending'
+    verification.email_provider_id = str(email_result.get('id') or '')[:120] or None
+    for previous in CustomerEmailVerification.query.filter_by(customer_id=customer.id, status='pending').all():
+        if previous.id != verification.id:
+            previous.status = 'rejected'
+            previous.failure_reason = 'Superseded by a newly accepted verification email'
+    log_security_event(
+        'customer_email_verification_email_accepted',
+        customer.phone,
+        True,
+        customer_id=customer.id,
+        details=f'Request {verification.id}; Resend accepted the message',
+    )
+    db.session.commit()
+    return jsonify({'message': generic_message}), 202
+
+
+@customer_auth_bp.post('/email-verification/confirm')
+@limiter.limit('5 per 15 minutes')
+@limiter.limit(
+    '5 per 15 minutes',
+    key_func=phone_identity_key,
+    escalate=True,
+    scope='email-verification-confirm-phone',
+)
+def confirm_customer_email_verification():
+    payload = request.get_json(silent=True) or {}
+    phone = normalize_kenyan_phone(payload.get('phone') or '')
+    turnstile_ok, turnstile_message = turnstile_required(payload, 'email_verification_confirm')
+    if not turnstile_ok:
+        log_security_event('customer_email_verification_turnstile_failed', phone, False, details=turnstile_message)
+        db.session.commit()
+        return jsonify({'error': turnstile_message}), 403
+
+    code = str(payload.get('code') or '').strip()
+    if not phone or not re.fullmatch(r'\d{6}', code):
+        return jsonify({'error': 'Enter your mobile number and six-digit verification code.'}), 400
+    customer = find_customer_by_phone(phone)
+    if customer is None or not customer.is_active:
+        return jsonify({'error': 'The verification code is invalid or expired.'}), 400
+
+    verification = CustomerEmailVerification.query.filter_by(
+        customer_id=customer.id,
+        status='pending',
+    ).order_by(CustomerEmailVerification.id.desc()).with_for_update().first()
+    if verification is None:
+        return jsonify({'error': 'The verification code is invalid or expired.'}), 400
+    if verification.expires_at <= datetime.utcnow():
+        verification.status = 'expired'
+        log_security_event('customer_email_verification_expired', customer.phone, False, customer_id=customer.id, details=f'Request {verification.id}')
+        db.session.commit()
+        return jsonify({'error': 'The verification code is invalid or expired.'}), 400
+    if verification.attempts >= min(verification.max_attempts, EMAIL_VERIFICATION_MAX_ATTEMPTS):
+        verification.status = 'rejected'
+        verification.failure_reason = 'Too many incorrect verification attempts'
+        log_security_event('customer_email_verification_locked', customer.phone, False, customer_id=customer.id, details=f'Request {verification.id}')
+        db.session.commit()
+        return jsonify({'error': 'Too many incorrect verification attempts. Request a new code.'}), 429
+    if (customer.email or '').strip().lower() != verification.email:
+        verification.status = 'rejected'
+        verification.failure_reason = 'Customer email changed before verification'
+        log_security_event('customer_email_verification_failed', customer.phone, False, customer_id=customer.id, details=f'Request {verification.id}; registered email changed')
+        db.session.commit()
+        return jsonify({'error': 'The registered email changed. Request a new verification code.'}), 400
+    if not verify_reset_code(verification.code_hash, code):
+        verification.attempts += 1
+        if verification.attempts >= min(verification.max_attempts, EMAIL_VERIFICATION_MAX_ATTEMPTS):
+            verification.status = 'rejected'
+            verification.failure_reason = 'Too many incorrect verification attempts'
+        log_security_event(
+            'customer_email_verification_failed',
+            customer.phone,
+            False,
+            customer_id=customer.id,
+            details=f'Request {verification.id}; attempt {verification.attempts}',
+        )
+        db.session.commit()
+        return jsonify({'error': 'The verification code is invalid or expired.'}), 400
+
+    now = datetime.utcnow()
+    verification.status = 'verified'
+    verification.verified_at = now
+    customer.email_verified_at = now
+    customer.updated_at = now
+    log_security_event(
+        'customer_email_verified',
+        customer.phone,
+        True,
+        customer_id=customer.id,
+        details=f'Request {verification.id}',
+    )
+    db.session.commit()
+    return jsonify({'message': 'Your registered email address is verified.'}), 200
+
+
+@customer_auth_bp.post('/pin-reset/request')
+@limiter.limit("3 per hour")
+@limiter.limit(
+    '3 per hour',
+    key_func=phone_identity_key,
+    escalate=True,
+    scope='pin-reset-request-phone',
+)
+def request_pin_reset():
+    payload = request.get_json(silent=True) or {}
+    phone = normalize_kenyan_phone(payload.get('phone') or '')
+    turnstile_ok, turnstile_message = turnstile_required(payload, 'pin_reset')
+    if not turnstile_ok:
+        log_security_event('pin_reset_turnstile_failed', phone, False, details=turnstile_message)
+        db.session.commit()
+        return jsonify({'error': turnstile_message}), 403
+    if not phone:
+        return jsonify({'error': 'Enter a valid Kenyan mobile number.'}), 400
 
     customer = find_customer_by_phone(phone)
     if customer is None or not customer.is_active:
@@ -304,31 +565,83 @@ def request_pin_reset():
         log_security_event('pin_reset_requested', phone, False, details='No active customer account')
         return jsonify({'message': 'If an account is associated with this number, reset instructions have been prepared.'}), 202
 
-    existing = PinResetRequest.query.filter_by(customer_id=customer.id, status='pending').order_by(PinResetRequest.id.desc()).first()
-    if existing is not None and existing.expires_at and existing.expires_at > datetime.utcnow():
-        log_security_event('pin_reset_requested', phone, True, customer_id=customer.id, details=f'Request {existing.id} already pending')
-        return jsonify({'message': 'If an account is associated with this number, reset instructions have been prepared.', 'request_id': existing.id}), 202
+    if not customer.email_verified_at or not (customer.email or '').strip():
+        log_security_event('pin_reset_email_unverified', phone, False, customer_id=customer.id, details='Recovery email is missing or has not been verified')
+        db.session.commit()
+        return jsonify({'message': 'If an account is associated with this number, reset instructions have been prepared.'}), 202
 
     code = generate_reset_code()
+    now = datetime.utcnow()
     reset = PinResetRequest(
         customer_id=customer.id,
         phone=normalize_phone(customer.phone),
         temporary_code_hash=hash_reset_code(code),
-        status='pending',
-        expires_at=datetime.utcnow() + timedelta(minutes=RESET_CODE_TTL_MINUTES),
+        status='issuing',
+        email_status='pending',
+        expires_at=now + timedelta(minutes=RESET_CODE_TTL_MINUTES),
     )
     db.session.add(reset)
-    log_security_event('pin_reset_requested', phone, True, customer_id=customer.id, details=f'Request {reset.id} created; temporary code issued out-of-band')
     db.session.commit()
-    return jsonify({'message': 'If an account is associated with this number, reset instructions have been prepared.', 'request_id': reset.id}), 202
+
+    try:
+        email_result = get_resend_service().send_customer_pin_recovery(
+            customer_email=customer.email.strip(),
+            customer_name=customer.full_name,
+            recovery_code=code,
+            expires_at=reset.expires_at,
+        )
+    except ResendEmailError:
+        reset.status = 'rejected'
+        reset.email_status = 'failed'
+        reset.failure_reason = 'Recovery email was not accepted by the email provider.'
+        reset.rejection_reason = 'Recovery email failed'
+        reset.rejected_at = datetime.utcnow()
+        log_security_event('pin_reset_email_failed', phone, False, customer_id=customer.id, details=f'Request {reset.id}; provider did not accept the message')
+        db.session.commit()
+        return jsonify({'message': 'If an account is associated with this number, reset instructions have been prepared.'}), 202
+
+    reset.email_status = 'accepted'
+    reset.email_provider_id = str(email_result.get('id') or '')[:120] or None
+    reset.status = 'pending'
+    for previous in PinResetRequest.query.filter_by(customer_id=customer.id, status='pending').all():
+        if previous.id != reset.id:
+            previous.status = 'rejected'
+            previous.rejected_at = datetime.utcnow()
+            previous.rejection_reason = 'Superseded by a newly accepted recovery email'
+    log_security_event('pin_reset_email_accepted', phone, True, customer_id=customer.id, details=f'Request {reset.id}; Resend accepted the message')
+    db.session.commit()
+    return jsonify({'message': 'If an account is associated with this number, reset instructions have been prepared.'}), 202
 
 
 @customer_auth_bp.post('/pin-reset/confirm')
+@limiter.limit("5 per 15 minutes")
+@limiter.limit(
+    '5 per 15 minutes',
+    key_func=phone_identity_key,
+    escalate=True,
+    scope='pin-reset-confirm-phone',
+)
 def confirm_pin_reset():
     payload = request.get_json(silent=True) or {}
-    try:
-        reset_id = int(payload.get('request_id'))
-    except (TypeError, ValueError):
+    turnstile_ok, turnstile_message = turnstile_required(payload, 'pin_reset_confirm')
+    if not turnstile_ok:
+        log_security_event('pin_reset_turnstile_failed', '', False, details=turnstile_message)
+        db.session.commit()
+        return jsonify({'error': turnstile_message}), 403
+    request_id = payload.get('request_id')
+    if request_id:
+        try:
+            reset = PinResetRequest.query.filter_by(id=int(request_id)).with_for_update().first()
+        except (TypeError, ValueError):
+            return jsonify({'error': 'A valid reset request is required.'}), 400
+    else:
+        phone = normalize_kenyan_phone(payload.get('phone') or '')
+        customer_for_reset = find_customer_by_phone(phone) if phone else None
+        reset = PinResetRequest.query.filter_by(
+            customer_id=customer_for_reset.id,
+            status='pending',
+        ).order_by(PinResetRequest.id.desc()).with_for_update().first() if customer_for_reset else None
+    if reset is None:
         return jsonify({'error': 'A valid reset request is required.'}), 400
     code = (payload.get('code') or '').strip()
     new_pin = (payload.get('new_pin') or '').strip()
@@ -338,29 +651,33 @@ def confirm_pin_reset():
     if not re.fullmatch(r'\d{4}', new_pin):
         return jsonify({'error': 'New PIN must be exactly 4 digits.'}), 400
 
-    reset = PinResetRequest.query.get_or_404(reset_id)
     customer = reset.customer
     if customer is None or not customer.is_active:
         return jsonify({'error': 'This reset request is invalid.'}), 404
-
-    allowed, message = rate_limit_confirm(customer.phone)
-    if not allowed:
-        log_security_event('pin_reset_rate_limited', customer.phone, False, customer_id=customer.id, details=message)
-        return jsonify({'error': message}), 429
+    if reset.email_status != 'accepted' or not customer.email_verified_at:
+        log_security_event(
+            'pin_reset_confirm_failed',
+            customer.phone,
+            False,
+            customer_id=customer.id,
+            details=f'Request {reset.id}; recovery email is not verified and accepted',
+        )
+        db.session.commit()
+        return jsonify({'error': 'This reset request is no longer valid. Request a new code.'}), 400
 
     if reset.status != 'pending':
         return jsonify({'error': 'This reset request is no longer active.'}), 400
     if reset.expires_at is None or reset.expires_at < datetime.utcnow():
         reset.status = 'expired'
-        db.session.commit()
         log_security_event('pin_reset_expired', customer.phone, False, customer_id=customer.id, details=f'Request {reset.id}')
+        db.session.commit()
         return jsonify({'error': 'This reset request has expired. Please request a new code.'}), 400
 
     if reset.attempts >= reset.max_attempts:
         reset.status = 'rejected'
         reset.failure_reason = 'Too many incorrect reset attempts'
-        db.session.commit()
         log_security_event('pin_reset_locked', customer.phone, False, customer_id=customer.id, details=f'Request {reset.id}')
+        db.session.commit()
         return jsonify({'error': 'Too many incorrect reset attempts. Please contact support.'}), 429
 
     if not verify_reset_code(reset.temporary_code_hash, code):
@@ -368,8 +685,8 @@ def confirm_pin_reset():
         if reset.attempts >= reset.max_attempts:
             reset.status = 'rejected'
             reset.failure_reason = 'Too many incorrect reset attempts'
-        db.session.commit()
         log_security_event('pin_reset_confirm_failed', customer.phone, False, customer_id=customer.id, details=f'Request {reset.id}; attempt {reset.attempts}')
+        db.session.commit()
         return jsonify({'error': 'The reset code is incorrect.'}), 401
 
     if customer.pin_hash and verify_pin(customer.pin_hash, new_pin):
@@ -379,8 +696,8 @@ def confirm_pin_reset():
     customer.updated_at = datetime.utcnow()
     reset.status = 'completed'
     reset.completed_at = datetime.utcnow()
-    db.session.commit()
     log_security_event('pin_reset_completed', customer.phone, True, customer_id=customer.id, details=f'Request {reset.id}')
+    db.session.commit()
     return jsonify({'message': 'Your PIN has been reset successfully.'}), 200
 
 

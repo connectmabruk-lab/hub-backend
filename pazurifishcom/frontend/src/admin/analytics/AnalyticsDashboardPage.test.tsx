@@ -21,7 +21,7 @@ describe('AnalyticsDashboardPage', () => {
     const user = userEvent.setup()
     render(<AnalyticsDashboardPage />)
 
-    const categoryLegend = screen.getByText('Raw Fish Butchery').closest('button')
+    const categoryLegend = (await screen.findByText('Raw Fish Butchery')).closest('button')
     expect(categoryLegend).not.toBeNull()
     await user.click(categoryLegend!)
     expect(screen.getAllByText('Raw Fish Butchery')).toHaveLength(2)

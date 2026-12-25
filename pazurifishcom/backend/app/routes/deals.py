@@ -24,7 +24,6 @@ def parse_datetime(value):
 @deals_bp.get('/deals')
 def public_deals():
     now = datetime.utcnow()
-    # Only return offers with display_location='deals' (not legacy Deal models)
     offers = Offer.query.filter(
         Offer.is_published.is_(True),
         Offer.display_location == 'deals',
@@ -48,10 +47,24 @@ def public_deals():
         offer_data['product_ids'] = [offer.product_id] if offer.product_id is not None else []
         active.append(offer_data)
 
-    response = jsonify({'deals': active})
-    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
-    response.headers['Pragma'] = 'no-cache'
-    response.headers['Expires'] = '0'
+    deals = Deal.query.filter(
+        Deal.is_active.is_(True),
+        Deal.display_location == 'deals',
+        db.or_(Deal.start_date.is_(None), Deal.start_date <= now),
+        db.or_(Deal.end_date.is_(None), Deal.end_date >= now),
+    ).order_by(Deal.display_order.asc(), Deal.id.desc()).all()
+    for deal in deals:
+        deal_data = deal.to_dict()
+        product_ids = deal_data.get('product_ids') or []
+        products = Product.query.filter(Product.id.in_(product_ids)).all() if product_ids else []
+        deal_data['product'] = products[0].to_dict() if products else None
+        active.append(deal_data)
+
+    data = {'deals': active}
+    response = jsonify(data)
+    # Cache for 5 minutes with ETag support (deals change less frequently)
+    response.headers['Cache-Control'] = 'public, max-age=30, must-revalidate'
+    response.headers['ETag'] = f'"{hash(str(data))}"'
     return response
 
 

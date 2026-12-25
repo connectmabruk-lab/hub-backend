@@ -7,6 +7,21 @@ export default defineConfig(({ mode }) => {
 
   return {
     plugins: [react()],
+    build: {
+      target: 'es2022',
+      cssCodeSplit: true,
+      sourcemap: false,
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (id.includes('/node_modules/react/') || id.includes('/node_modules/react-dom/') || id.includes('/node_modules/react-router')) return 'react-vendor'
+            if (id.includes('/node_modules/lucide-react/') || id.includes('/node_modules/react-icons/')) return 'icons'
+            if (id.includes('/node_modules/leaflet/') || id.includes('/node_modules/react-leaflet/')) return 'maps'
+            return undefined
+          },
+        },
+      },
+    },
     server: {
       port: 5173,
       host: true,

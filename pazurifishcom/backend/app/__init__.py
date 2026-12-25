@@ -4,19 +4,17 @@ from datetime import datetime, timedelta
 
 from flask import Flask, jsonify, request
 from flask_cors import CORS
-from flask_limiter import Limiter
-from flask_limiter.util import get_remote_address
 from sqlalchemy import inspect, text
 from sqlalchemy import create_engine
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from werkzeug.exceptions import HTTPException
 from werkzeug.security import generate_password_hash
 
-from app.config import Config, _is_production_runtime
-from app.extensions import db
+from app.config import Config, _is_production_runtime, configure_trusted_proxy
+from app.extensions import db, limiter
 from app.models import (
     AdminUser, AdminToken, AdminSetting, BlogArticle, Category, Deal, DeliveryDestination, DeliveryZone, HeroContent, Offer,
-    Order, OrderItem, OrderStatusUpdate, Product, Sale, SaleItem,
+    Order, OrderItem, OrderStatusUpdate, Product, RateLimitBucket, Sale, SaleItem,
     StockMovement, WhatsAppMessage, LoyaltySettings, ProductVariation,
 )
 from app.payments.kopokopo.models import KopokopoPayment, KopokopoWebhookEvent
@@ -127,6 +125,20 @@ def validate_kopokopo_production_config() -> None:
 def ensure_schema_compatibility():
     inspector = inspect(db.engine)
     tables = set(inspector.get_table_names())
+
+    if 'product_specifications' in tables:
+        specification_columns = {
+            column['name'] for column in inspector.get_columns('product_specifications')
+        }
+        if 'value' not in specification_columns:
+            dialect = db.engine.dialect.name
+            ddl = (
+                'ALTER TABLE product_specifications ADD COLUMN value TEXT DEFAULT \'\''
+                if dialect in {'postgresql', 'sqlite'}
+                else 'ALTER TABLE product_specifications ADD COLUMN value TEXT'
+            )
+            with db.engine.begin() as conn:
+                conn.execute(text(ddl))
 
     if 'stock_movements' in tables:
         stock_columns = {
@@ -251,6 +263,12 @@ def ensure_schema_compatibility():
                 with db.engine.begin() as conn:
                     conn.execute(text(ddl))
 
+    if 'product_variations' in tables:
+        variation_columns = {column['name'] for column in inspector.get_columns('product_variations')}
+        if 'is_default' not in variation_columns:
+            with db.engine.begin() as conn:
+                conn.execute(text('ALTER TABLE product_variations ADD COLUMN is_default BOOLEAN DEFAULT FALSE'))
+
     if 'order_items' in tables:
         order_item_columns = {column['name'] for column in inspector.get_columns('order_items')}
         for column_name, ddl in {
@@ -291,6 +309,7 @@ def ensure_schema_compatibility():
             'pin_hash': 'ALTER TABLE customers ADD COLUMN pin_hash VARCHAR(255)',
             'auth_token': 'ALTER TABLE customers ADD COLUMN auth_token VARCHAR(255)',
             'is_active': 'ALTER TABLE customers ADD COLUMN is_active BOOLEAN DEFAULT TRUE',
+            'email_verified_at': 'ALTER TABLE customers ADD COLUMN email_verified_at TIMESTAMP',
             'updated_at': 'ALTER TABLE customers ADD COLUMN updated_at TIMESTAMP',
         }.items():
             if column_name not in customer_columns:
@@ -302,6 +321,16 @@ def ensure_schema_compatibility():
         if not phone_index_exists:
             with db.engine.begin() as conn:
                 conn.execute(text('CREATE UNIQUE INDEX IF NOT EXISTS ix_customers_phone ON customers(phone)'))
+
+    if 'pin_reset_requests' in tables:
+        reset_columns = {column['name'] for column in inspector.get_columns('pin_reset_requests')}
+        for column_name, ddl in {
+            'email_status': "ALTER TABLE pin_reset_requests ADD COLUMN email_status VARCHAR(24) NOT NULL DEFAULT 'not_sent'",
+            'email_provider_id': 'ALTER TABLE pin_reset_requests ADD COLUMN email_provider_id VARCHAR(120)',
+        }.items():
+            if column_name not in reset_columns:
+                with db.engine.begin() as conn:
+                    conn.execute(text(ddl))
 
     if 'loyalty_accounts' in tables:
         loyalty_columns = {column['name'] for column in inspector.get_columns('loyalty_accounts')}
@@ -416,6 +445,7 @@ def ensure_schema_compatibility():
             'ix_product_available_category': 'CREATE INDEX IF NOT EXISTS ix_product_available_category ON products(is_available, category)',
             'ix_product_available_featured': 'CREATE INDEX IF NOT EXISTS ix_product_available_featured ON products(is_available, featured)',
             'ix_product_category_featured': 'CREATE INDEX IF NOT EXISTS ix_product_category_featured ON products(category, featured)',
+            'ix_product_category_id': 'CREATE INDEX IF NOT EXISTS ix_product_category_id ON products(category_id)',
         }
         for index_name, ddl in indexes_to_create.items():
             if index_name not in existing_index_names:
@@ -433,6 +463,48 @@ def ensure_schema_compatibility():
             if index_name not in existing_index_names:
                 with db.engine.begin() as conn:
                     conn.execute(text(ddl))
+
+    # Add indexes for frequently queried tables
+    index_definitions = {
+        'categories': [
+            ('ix_categories_active_homepage', 'CREATE INDEX IF NOT EXISTS ix_categories_active_homepage ON categories(is_active, show_on_homepage, display_order)'),
+        ],
+        'hero_content': [
+            ('ix_hero_content_published_sort', 'CREATE INDEX IF NOT EXISTS ix_hero_content_published_sort ON hero_content(is_published, sort_order)'),
+        ],
+        'offers': [
+            ('ix_offers_published_location', 'CREATE INDEX IF NOT EXISTS ix_offers_published_location ON offers(is_published, display_location)'),
+            ('ix_offers_dates', 'CREATE INDEX IF NOT EXISTS ix_offers_dates ON offers(start_date, expiry_date)'),
+        ],
+        'deals': [
+            ('ix_deals_active_location', 'CREATE INDEX IF NOT EXISTS ix_deals_active_location ON deals(is_active, display_location)'),
+            ('ix_deals_dates', 'CREATE INDEX IF NOT EXISTS ix_deals_dates ON deals(start_date, end_date)'),
+            ('ix_deals_display_order', 'CREATE INDEX IF NOT EXISTS ix_deals_display_order ON deals(display_order, id)'),
+        ],
+        'menu_posters': [
+            ('ix_menu_posters_published', 'CREATE INDEX IF NOT EXISTS ix_menu_posters_published ON menu_posters(is_published, is_deleted, display_order)'),
+        ],
+        'blog_articles': [
+            ('ix_blog_status_category', 'CREATE INDEX IF NOT EXISTS ix_blog_status_category ON blog_articles(status, category)'),
+            ('ix_blog_published_at', 'CREATE INDEX IF NOT EXISTS ix_blog_published_at ON blog_articles(published_at)'),
+        ],
+        'customers': [
+            ('ix_customers_phone_active', 'CREATE INDEX IF NOT EXISTS ix_customers_phone_active ON customers(phone, is_active)'),
+            ('uq_customers_email_normalized', 'CREATE UNIQUE INDEX IF NOT EXISTS uq_customers_email_normalized ON customers(lower(email))'),
+        ],
+        'loyalty_accounts': [
+            ('ix_loyalty_customer_active', 'CREATE INDEX IF NOT EXISTS ix_loyalty_customer_active ON loyalty_accounts(customer_id, is_active)'),
+        ],
+    }
+
+    for table_name, indexes in index_definitions.items():
+        if table_name in tables:
+            table_indexes = inspector.get_indexes(table_name)
+            existing_index_names = {idx['name'] for idx in table_indexes}
+            for index_name, ddl in indexes:
+                if index_name not in existing_index_names:
+                    with db.engine.begin() as conn:
+                        conn.execute(text(ddl))
 
     # Note: New tables (promotions, loyalty_accounts, loyalty_transactions, loyalty_redemptions,
     # loyalty_settings, loyalty_consent, deals, mpesa_transactions, mpesa_config, admin_tokens)
@@ -647,6 +719,8 @@ def migrate_fish_kraft_category_name():
 def create_app():
     app = Flask(__name__)
     app.config.from_object(Config)
+    configure_trusted_proxy(app)
+    app.config['MAX_CONTENT_LENGTH'] = int(os.getenv('MAX_REQUEST_BYTES', str(10 * 1024 * 1024)))
     app.config['FRONTEND_URL'] = os.getenv('FRONTEND_URL', '').strip().rstrip('/')
     app.config['BACKEND_URL'] = (
         os.getenv('BACKEND_URL', '').strip().rstrip('/')
@@ -697,13 +771,12 @@ def create_app():
         always_send=True,
     )
 
-    # Rate limiting
-    limiter = Limiter(
-        get_remote_address,
-        app=app,
-        default_limits=["200 per day", "50 per hour"],
-        storage_uri="memory://",
+    app.config['RATELIMIT_DEFAULT'] = os.getenv(
+        'RATELIMIT_DEFAULT',
+        '200 per day;50 per hour',
     )
+    app.config['RATELIMIT_HEADERS_ENABLED'] = True
+    limiter.init_app(app)
 
     # Apply stricter limits to auth endpoints
     limiter.limit("5 per minute")(auth_bp)
@@ -713,6 +786,10 @@ def create_app():
     # Security headers
     @app.after_request
     def add_security_headers(response):
+        from app.security import request_correlation_id
+        response.headers.setdefault('X-Request-ID', getattr(request, 'pazuri_request_id', request_correlation_id()))
+        if getattr(request, 'pazuri_no_store', False):
+            response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
         # Prevent clickjacking
         response.headers['X-Frame-Options'] = 'DENY'
         # Prevent MIME type sniffing
@@ -724,11 +801,12 @@ def create_app():
         # Content Security Policy (adjust as needed for your frontend)
         csp = (
             "default-src 'self'; "
-            "script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
+            "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://challenges.cloudflare.com; "
             "style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data: https:; "
             "font-src 'self' data:; "
             "connect-src 'self' https://pazurifish-backend.onrender.com https://api.cloudinary.com; "
+            "frame-src 'self' https://challenges.cloudflare.com; "
             "frame-ancestors 'none'; "
             "base-uri 'self'; "
             "form-action 'self'"
@@ -755,6 +833,10 @@ def create_app():
 
     @app.before_request
     def log_api_request():
+        from app.security import request_correlation_id
+        request.pazuri_request_id = request_correlation_id()
+        if request.path.startswith('/api/customer/') or request.path.startswith('/api/auth/') or request.path.startswith('/api/admin/'):
+            request.pazuri_no_store = True
         if request.path.startswith('/api/'):
             if request.method == 'OPTIONS':
                 app.logger.info(
@@ -1090,11 +1172,12 @@ def create_app():
 
         if seed_initial_catalog_content:
             migrate_fish_kraft_category_name()
-            reconcile_approved_categories(db)
         if os.getenv('PAZURI_MIGRATE_CATEGORY_DISPLAY_NAMES', 'false').strip().lower() in {
             '1', 'true', 'yes', 'on',
         }:
             migrate_category_display_names(db)
+        if seed_initial_catalog_content:
+            reconcile_approved_categories(db)
         db.session.commit()
 
         if seed_initial_catalog_content and catalog_seeding_enabled:
@@ -1219,7 +1302,7 @@ def create_app():
         if checks['database']:
             try:
                 inspector = inspect(db.engine)
-                required_tables = {'admin_users', 'admin_tokens', 'customers', 'loyalty_accounts', 'products', 'orders'}
+                required_tables = {'admin_users', 'admin_tokens', 'customers', 'loyalty_accounts', 'products', 'orders', 'rate_limit_buckets'}
                 tables = set(inspector.get_table_names())
                 missing = sorted(required_tables - tables)
                 if not missing:
@@ -1256,7 +1339,7 @@ def create_app():
             with db.engine.connect() as connection:
                 connection.execute(text('SELECT 1'))
             inspector = inspect(db.engine)
-            required_tables = {'admin_users', 'admin_tokens', 'customers', 'loyalty_accounts', 'products', 'orders'}
+            required_tables = {'admin_users', 'admin_tokens', 'customers', 'loyalty_accounts', 'products', 'orders', 'rate_limit_buckets'}
             tables = set(inspector.get_table_names())
             missing = sorted(required_tables - tables)
             if missing:
@@ -1279,6 +1362,10 @@ def create_app():
         return jsonify({'error': 'Database operation failed.'}), 500
 
     # Global error handlers
+    @app.errorhandler(413)
+    def request_too_large(error):
+        return jsonify({'error': 'Request is too large.'}), 413
+
     @app.errorhandler(404)
     def not_found_error(error):
         return jsonify({'error': 'Resource not found'}), 404

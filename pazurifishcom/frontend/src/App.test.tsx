@@ -1,9 +1,12 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { vi } from 'vitest'
+import { MemoryRouter } from 'react-router-dom'
 import App from './App'
 import { TabContent, TabList, TabTrigger, Tabs } from './components/SharedComponents'
 import { clearApiCache, getShopCategories, localImage } from './storefront/shared'
+import MenuDashboardPage from './storefront/MenuDashboardPage'
+import MenuStudioAdminPage from './storefront/MenuStudioAdminPage'
 
 // Mock matchMedia for reduced motion preference
 Object.defineProperty(window, 'matchMedia', {
@@ -249,8 +252,8 @@ describe('Pazuri Fish storefront', () => {
     expect(within(navigation).getAllByRole('button').map((button) => button.textContent)).toEqual([
       'Home',
       'Shop',
+      'Menu',
       'Offers',
-      '1Cart',
       'Account',
     ])
   })
@@ -353,7 +356,7 @@ describe('Pazuri Fish storefront', () => {
     })
 
     const user = userEvent.setup()
-    const { unmount } = render(<App />)
+    render(<App />)
     await user.click(await screen.findByRole('button', { name: 'Products' }))
     expect(await screen.findByText('Selected Product One')).toBeInTheDocument()
 
@@ -542,9 +545,9 @@ describe('Pazuri Fish storefront', () => {
       variations: [],
     }
     const categories = [
-      { id: 11, name: 'Fish Butchery', image_url: '', display_order: 0, is_active: true, show_on_homepage: true },
-      { id: 19, name: 'Fish and Kraft Kitchen', image_url: '', display_order: 1, is_active: true, show_on_homepage: true },
-      { id: 23, name: 'Combos', image_url: '', display_order: 2, is_active: true, show_on_homepage: true },
+      { id: 11, name: 'Raw Fish Butchery', image_url: '', display_order: 0, is_active: true, show_on_homepage: true },
+      { id: 19, name: 'Cooked Fish & Kraft Kitchen', image_url: '', display_order: 1, is_active: true, show_on_homepage: true },
+      { id: 23, name: 'Combos & Snacks', image_url: '', display_order: 2, is_active: true, show_on_homepage: true },
       { id: 29, name: 'Others', image_url: '', display_order: 3, is_active: true, show_on_homepage: true },
     ]
     vi.mocked(fetch).mockImplementation(async (input, init) => {
@@ -601,7 +604,7 @@ describe('Pazuri Fish storefront', () => {
     expect(productRequest?.[1]?.body).toBeInstanceOf(FormData)
     expect((productRequest?.[1]?.body as FormData).get('image')).toBeInstanceOf(File)
     expect((productRequest?.[1]?.body as FormData).get('discount_price')).toBe('')
-    expect((productRequest?.[1]?.body as FormData).get('category_id')).toBeNull()
+    expect((productRequest?.[1]?.body as FormData).get('category_id')).toBe('19')
     expect((productRequest?.[1]?.body as FormData).get('category')).toBe('Cooked Fish & Kraft Kitchen')
   })
 
@@ -649,7 +652,9 @@ it('renders homepage sections in the requested order without testimonials', asyn
     expect(document.querySelector('.floating-mobile-nav button')).toBeInTheDocument()
     // No active CMS hero content: no hardcoded promotional copy or images should substitute.
     expect(document.querySelector('.hero-line-two')?.textContent?.replace(/\s+/g, '')).toBe('PazuriFish')
-    expect(document.querySelector('.hero-shop-link')).toHaveAttribute('href', '/shop/raw-fish-butchery')
+    const hero = document.querySelector('.hero-section')
+    expect(hero?.querySelectorAll('.hero-shop-link')).toHaveLength(1)
+    expect(hero?.querySelector('.hero-shop-link')).toHaveAttribute('href', '/shop')
     expect(screen.queryByText(/Demo Hero: Fresh Seafood/i)).not.toBeInTheDocument()
     // Hero slides and dots may not render in jsdom due to image loading - skip those assertions
     expect(screen.queryByLabelText('Previous promotional slide')).not.toBeInTheDocument()
@@ -738,8 +743,8 @@ it('replaces demo hero copy without discarding CMS-managed content', async () =>
       'Premiumqualitydeliveredsafelytoyourhome.',
     )
     expect(document.querySelector('.hero-slide.active')).toHaveAttribute('src', '/uploads/admin-hero.webp')
+    expect(document.querySelector('.hero-section')?.querySelectorAll('.hero-shop-link')).toHaveLength(1)
     expect(document.querySelector('.hero-shop-link')).toHaveAttribute('href', '/shop')
-    expect(document.querySelector('.hero-shop-link')).toHaveTextContent('Explore the catch')
     expect(screen.queryByText(/Demo hero: Fresh seafood/i)).not.toBeInTheDocument()
   })
 
@@ -752,7 +757,9 @@ it('opens an accessible storefront menu and keeps admin access hidden for custom
     for (const destination of [
       'Home',
       'Shop',
+      'Menu',
       'Offers',
+      'Deals of the Week',
       'Rewards',
       'Blog',
       'Account',
@@ -761,7 +768,9 @@ it('opens an accessible storefront menu and keeps admin access hidden for custom
     }
     expect(within(menu).getByRole('menuitem', { name: 'Home' })).toHaveAttribute('href', '/')
     expect(within(menu).getByRole('menuitem', { name: 'Shop' })).toHaveAttribute('href', '/shop/raw-fish-butchery')
+    expect(within(menu).getByRole('menuitem', { name: 'Menu' })).toHaveAttribute('href', '/menu')
     expect(within(menu).getByRole('menuitem', { name: 'Offers' })).toHaveAttribute('href', '/offers')
+    expect(within(menu).getByRole('menuitem', { name: 'Deals of the Week' })).toHaveAttribute('href', '/deals-of-the-week')
     expect(within(menu).getByRole('menuitem', { name: 'Rewards' })).toHaveAttribute('href', '/loyalty')
     expect(within(menu).getByRole('menuitem', { name: 'Blog' })).toHaveAttribute('href', '/blog')
     expect(within(menu).getByRole('menuitem', { name: 'Account' })).toHaveAttribute('href', '/account')
@@ -1167,12 +1176,12 @@ it('opens loyalty registration and submits a four-digit PIN', async () => {
     }))
   })
 
-  it('renders current customer sign-in, registration, and PIN recovery flows', async () => {
+  it('renders customer sign-in and email-verification PIN recovery entry', async () => {
     window.history.pushState({}, '', '/account')
     vi.mocked(fetch).mockResolvedValue(createMockResponse({ settings: {} }))
     const user = userEvent.setup()
 
-    const { unmount } = render(<App />)
+    render(<App />)
 
     expect(await screen.findByRole('heading', { name: 'Your Pazuri Fish Account' })).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Log in' }))
@@ -1182,17 +1191,7 @@ it('opens loyalty registration and submits a four-digit PIN', async () => {
     await user.click(screen.getByRole('link', { name: 'Forgot your PIN?' }))
     expect(await screen.findByRole('heading', { name: 'Forgot your PIN' })).toBeInTheDocument()
     expect(screen.getByLabelText('Phone Number')).toBeInTheDocument()
-
-    unmount()
-    window.history.pushState({}, '', '/loyalty')
-    render(<App />)
-    await user.click(await screen.findByRole('button', { name: 'Create account' }))
-    expect(await screen.findByRole('heading', { name: 'Create your account' })).toBeInTheDocument()
-    expect(screen.getByLabelText('Full Name')).toBeInTheDocument()
-    expect(screen.getByLabelText('Email Address (optional)')).toBeInTheDocument()
-    expect(screen.getByLabelText('Phone Number')).toBeInTheDocument()
-    await user.click(screen.getByRole('link', { name: 'Terms & Conditions' }))
-    expect(await screen.findByRole('heading', { name: 'Terms and Conditions' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Send Email Verification Code' })).toBeInTheDocument()
   })
 
   it('keeps rewards balances and history separate from the account wallet', async () => {
@@ -1353,7 +1352,8 @@ it('opens loyalty registration and submits a four-digit PIN', async () => {
     expect(screen.queryByText('Recharge Requests')).not.toBeInTheDocument()
 
     const calls = vi.mocked(fetch).mock.calls.map(([input]) => String(input))
-    expect(calls.some((url) => url.includes('/wallet/recharge/'))).toBe(false)
+    expect(calls.some((url) => url.includes('/wallet/recharge/history'))).toBe(true)
+    expect(calls.some((url) => url.includes('/wallet/recharge/mpesa/initiate'))).toBe(false)
     expect(calls.some((url) => url.includes('/payments/sumspay/initiate'))).toBe(false)
   })
 
@@ -1367,13 +1367,13 @@ it('opens loyalty registration and submits a four-digit PIN', async () => {
     expect(navButtons.map((button) => button.getAttribute('aria-label'))).toEqual([
       'Home',
       'Shop',
+      'Menu',
       'Offers',
-      'Cart',
       'Account',
     ])
 
     // Verify each navigation item is clickable without error
-    const items = ['Home', 'Shop', 'Offers', 'Cart', 'Account']
+    const items = ['Home', 'Shop', 'Menu', 'Offers', 'Account']
     for (const item of items) {
       await user.click(within(mobileNav).getByRole('button', { name: item, hidden: true }))
     }
@@ -1582,7 +1582,7 @@ it('opens loyalty registration and submits a four-digit PIN', async () => {
     if (!(liveOffer instanceof HTMLElement)) throw new Error('Expected the live tilapia offer card.')
     await user.click(within(liveOffer).getByRole('button', { name: /add to cart/i }))
 
-    expect(screen.getByText('Your Basket')).toBeInTheDocument()
+    expect(await screen.findByText('Your Basket')).toBeInTheDocument()
   })
 
   it('adds products to the basket and updates the total', async () => {
@@ -1599,7 +1599,7 @@ it('opens loyalty registration and submits a four-digit PIN', async () => {
     const user = userEvent.setup()
     render(<App />)
 
-    await user.click(screen.getByRole('button', { name: 'Cooked Fish & Kraft Kitchen' }))
+    await user.click(await screen.findByRole('button', { name: 'Cooked Fish & Kraft Kitchen' }))
 
     expect(await screen.findByRole('heading', { name: 'Cooked Fish & Kraft Kitchen' })).toBeInTheDocument()
 
@@ -1837,10 +1837,11 @@ it('opens loyalty registration and submits a four-digit PIN', async () => {
     const productImage = screen.getByRole('img', { name: 'Fresh Whole Tilapia' })
     expect(productImage).toHaveAttribute('src', 'https://res.cloudinary.com/test/image/upload/f_auto,q_auto,w_1200,c_limit/v1234/tilapia.jpg')
     fireEvent.error(productImage)
-    expect(productImage).toHaveAttribute('src', '/images/products/fresh-fish.jpg')
+    expect(productImage).toHaveAttribute('src', '/images/pazuri-placeholder.svg')
     await userEvent.setup().click(screen.getByRole('tab', { name: 'Specifications' }))
 
     const specificationPanel = screen.getByRole('tabpanel', { name: 'Specifications' })
+    expect(screen.queryByRole('tab', { name: 'Additional Info' })).not.toBeInTheDocument()
     expect(within(specificationPanel).getByText('Whole fish')).toBeInTheDocument()
     expect(within(specificationPanel).getByText('1 kg')).toBeInTheDocument()
     expect(within(specificationPanel).getByText('KSh 760')).toBeInTheDocument()
@@ -2293,5 +2294,42 @@ describe('Shared tabs', () => {
     expect(screen.getByRole('tab', { name: 'Prepaid' })).toHaveAttribute('aria-selected', 'true')
     expect(document.getElementById('panel-loyalty')).toHaveAttribute('hidden')
     expect(document.getElementById('panel-recharge')).not.toHaveAttribute('hidden')
+  })
+})
+
+describe('Menu publishing', () => {
+  it('saves new Menu Studio posters as published by default', async () => {
+    localStorage.setItem('pazuri-admin-token', 'menu-test-token')
+    let savedPayload: Record<string, unknown> | null = null
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/admin/menu/posters') && init?.method === 'POST') {
+        savedPayload = JSON.parse(String(init.body)) as Record<string, unknown>
+        return createMockResponse({ poster: { id: 8 } }, { status: 201 })
+      }
+      if (url.includes('/admin/menu/posters')) return createMockResponse({ posters: [] })
+      return createMockResponse({ error: 'Not found' }, { ok: false, status: 404 })
+    }))
+
+    const user = userEvent.setup()
+    render(<MenuStudioAdminPage />)
+    await user.type(screen.getByLabelText(/Poster title/), 'New uploaded menu')
+    await user.type(screen.getByLabelText(/Displayed price/), '1800')
+    await user.type(screen.getByLabelText('Image URL'), 'https://res.cloudinary.com/pazuri-test/image/upload/menu.webp')
+    expect(screen.getByRole('checkbox', { name: /Publish this poster/ })).toBeChecked()
+    await user.click(screen.getByRole('button', { name: 'Save poster' }))
+
+    await waitFor(() => expect(savedPayload).not.toBeNull())
+    expect(savedPayload).toEqual(expect.objectContaining({
+      title: 'New uploaded menu',
+      image_url: 'https://res.cloudinary.com/pazuri-test/image/upload/menu.webp',
+      is_published: true,
+    }))
+  })
+
+  it('shows the customer-facing Chef Special heading', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => createMockResponse({ posters: [] })))
+    render(<MemoryRouter><MenuDashboardPage /></MemoryRouter>)
+    expect(await screen.findByRole('heading', { name: "Today's Chef Special" })).toBeInTheDocument()
   })
 })

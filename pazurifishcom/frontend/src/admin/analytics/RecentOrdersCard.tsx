@@ -30,7 +30,7 @@ export default function RecentOrdersCard({ onViewAll, orders }: RecentOrdersCard
             amount: `KSh ${Number(order.total || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
             status: String(order.payment_status || '').toUpperCase() === 'PAID' ? 'Completed' : 'Pending',
           }))
-          : recentOrders).map((order, index) => (
+          : []).map((order, index) => (
           <article className="analytics-order-row" key={order.id}>
             <span className={`analytics-order-avatar tone-${index % 2}`}>{order.initials}</span>
             <div className="analytics-order-customer">

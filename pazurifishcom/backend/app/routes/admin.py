@@ -2,6 +2,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
 from flask import Blueprint, Response, current_app, jsonify, request, stream_with_context
+from sqlalchemy import or_
 from sqlalchemy.orm import joinedload
 from sqlalchemy.exc import IntegrityError
 
@@ -18,6 +19,7 @@ from app.models import (
     BusinessResetRun,
     Category,
     Customer,
+    CustomerActivityEvent,
     LoyaltyAccount,
     LoyaltySettings,
     LoyaltyTransaction,
@@ -27,11 +29,14 @@ from app.models import (
     OrderStatusUpdate,
     OverviewBaseline,
     Product,
+    get_cdn_url,
     Sale,
     StockMovement,
+    WalletAccount,
 )
 from app.routes.auth import get_authenticated_admin
 from app.routes.wallet import calculate_loyalty_points
+from app.phone_numbers import normalize_kenyan_phone
 
 admin_bp = Blueprint('admin', __name__, url_prefix='/api/admin')
 
@@ -67,9 +72,11 @@ def track_public_admin_analytics():
     customer_id = None
     auth = request.headers.get('Authorization', '')
     if auth.startswith('Bearer '):
-        customer = get_authenticated_admin()
+        token = auth.split(' ', 1)[1].strip()
+        from app.routes.customer_auth import get_customer_from_token
+        customer = get_customer_from_token(token)
         if customer is not None:
-            customer_id = getattr(customer, 'id', None)
+            customer_id = customer.id
 
     event = AnalyticsEvent(
         event_type=event_type,
@@ -143,6 +150,99 @@ def get_admin_analytics_report():
             'chart': chart,
             'location': {'country': 'Kenya', 'visitors': unique_visitors},
         },
+    })
+
+
+@admin_bp.get('/analytics/customer-activity')
+def get_customer_activity_analytics():
+    if not require_admin():
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    page = max(request.args.get('page', 1, type=int), 1)
+    per_page = min(max(request.args.get('per_page', 20, type=int), 1), 100)
+    search = str(request.args.get('search') or '').strip().lower()
+
+    query = Customer.query
+    if search:
+        pattern = f'%{search}%'
+        query = query.filter(
+            or_(
+                db.func.lower(Customer.full_name).like(pattern),
+                db.func.lower(db.func.coalesce(Customer.phone, '')).like(pattern),
+                db.func.lower(db.func.coalesce(Customer.email, '')).like(pattern),
+            )
+        )
+
+    pagination = query.order_by(Customer.created_at.desc(), Customer.id.desc()).paginate(
+        page=page,
+        per_page=per_page,
+        error_out=False,
+    )
+
+    rows = []
+    for customer in pagination.items:
+        activity_events = CustomerActivityEvent.query.filter_by(customer_id=customer.id).all()
+        login_events = [
+            event for event in activity_events
+            if event.event_type == 'login' and event.success
+        ]
+        checkout_events = [
+            event for event in activity_events
+            if event.event_type == 'checkout_start'
+        ]
+        registration_event = next(
+            (event for event in activity_events if event.event_type == 'registration'),
+            None,
+        )
+
+        normalized_phone = normalize_kenyan_phone(customer.phone)
+        phone_variants = {
+            customer.phone,
+            normalized_phone,
+            f'+{normalized_phone}' if normalized_phone else '',
+            f'0{normalized_phone[3:]}' if normalized_phone and len(normalized_phone) >= 4 else '',
+        }
+        phone_variants.discard('')
+        customer_orders = Order.query.filter(Order.customer_phone.in_(list(phone_variants))).all()
+        last_order = max(
+            (order.created_at for order in customer_orders if order.created_at),
+            default=None,
+        )
+
+        event_dates = [event.created_at for event in activity_events if event.created_at]
+        if last_order is not None:
+            event_dates.append(last_order)
+        last_activity = max(event_dates, default=None)
+
+        rows.append({
+            'customer_id': customer.id,
+            'customer_name': customer.full_name,
+            'phone': customer.phone,
+            'email': customer.email,
+            'registration_date': customer.created_at.isoformat() if customer.created_at else None,
+            'first_time_signup': bool(registration_event is not None),
+            'prepaid_account': bool(WalletAccount.query.filter_by(customer_id=customer.id).first()),
+            'loyalty_account': bool(LoyaltyAccount.query.filter_by(customer_id=customer.id).first()),
+            'total_login_count': len(login_events),
+            'last_login': max(
+                (event.created_at for event in login_events if event.created_at),
+                default=None,
+            ).isoformat() if login_events and max(
+                (event.created_at for event in login_events if event.created_at),
+                default=None,
+            ) else None,
+            'total_checkout_visits': len(checkout_events),
+            'total_orders': len(customer_orders),
+            'last_activity': last_activity.isoformat() if last_activity else None,
+            'account_status': 'Active' if customer.is_active else 'Inactive',
+        })
+
+    return jsonify({
+        'customers': rows,
+        'total': pagination.total,
+        'pages': pagination.pages,
+        'page': pagination.page,
+        'per_page': pagination.per_page,
     })
 
 
@@ -446,6 +546,44 @@ def admin_orders():
         joinedload(Order.payment_verifications),
     ).order_by(Order.created_at.desc()).all()]
     return jsonify({'orders': orders})
+
+
+@admin_bp.get('/orders/<int:order_id>')
+def admin_order_detail(order_id):
+    if get_authenticated_admin() is None:
+        return jsonify({'error': 'Unauthorized'}), 401
+    order = Order.query.options(
+        joinedload(Order.items),
+        joinedload(Order.status_updates),
+        joinedload(Order.payment_verifications),
+    ).filter_by(id=order_id).first()
+    if order is None:
+        return jsonify({'error': 'Order not found.'}), 404
+
+    payload = order.to_dict(include_admin_details=True)
+    product_ids = [
+        item.product_id for item in order.items
+        if item.product_id is not None
+    ]
+    products = {
+        product.id: product
+        for product in Product.query.filter(Product.id.in_(product_ids)).all()
+    } if product_ids else {}
+    payload['items'] = [
+        {
+            **item.to_dict(),
+            'product_image_url': get_cdn_url(products[item.product_id].image_url or '') if item.product_id in products else '',
+            'product_unit': products[item.product_id].unit if item.product_id in products else '',
+        }
+        for item in order.items
+    ]
+    phone = normalize_kenyan_phone(order.customer_phone)
+    phone_variants = [order.customer_phone, phone, f'+{phone}', f'0{phone[3:]}' ] if phone else [order.customer_phone]
+    customer = Customer.query.filter(Customer.phone.in_(phone_variants)).first()
+    payload['customer_email'] = customer.email if customer and customer.email else ''
+    response = jsonify({'order': payload})
+    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    return response
 
 
 @admin_bp.get('/overview')
