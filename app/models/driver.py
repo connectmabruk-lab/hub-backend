@@ -1,0 +1,45 @@
+from app.extensions import db
+from datetime import datetime, timezone
+
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+
+class Driver(db.Model):
+    __tablename__ = "drivers"
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="CASCADE"), unique=True, nullable=False, index=True)
+    full_name = db.Column(db.String(255), nullable=False)
+    phone_number = db.Column(db.String(50), nullable=True)
+    profile_image = db.Column(db.String(500), nullable=True)
+    verification_status = db.Column(db.String(50), nullable=False, default="pending")
+    availability_status = db.Column(db.String(50), nullable=False, default="offline")
+    rating = db.Column(db.Numeric(3, 2), nullable=True, default=None)
+    total_trips = db.Column(db.Integer, default=0, nullable=False)
+    total_earnings_cents = db.Column(db.BigInteger, default=0, nullable=False)
+    created_at = db.Column(db.DateTime, default=utcnow, nullable=False)
+    updated_at = db.Column(db.DateTime, default=utcnow, onupdate=utcnow, nullable=False)
+
+    user = db.relationship("User", back_populates="driver")
+    trips = db.relationship("Trip", back_populates="driver", cascade="all, delete-orphan")
+    earnings = db.relationship("Earnings", back_populates="driver", cascade="all, delete-orphan")
+    driver_quests = db.relationship("DriverQuest", back_populates="driver", cascade="all, delete-orphan")
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "user_id": self.user_id,
+            "full_name": self.full_name,
+            "phone_number": self.phone_number,
+            "profile_image": self.profile_image,
+            "verification_status": self.verification_status,
+            "availability_status": self.availability_status,
+            "rating": float(self.rating) if self.rating is not None else None,
+            "total_trips": self.total_trips,
+            "total_earnings_cents": self.total_earnings_cents,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "user": self.user.to_dict() if self.user else None,
+        }
