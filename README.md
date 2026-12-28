@@ -12,7 +12,21 @@ cp .env.example .env
 
 Set unique `SECRET_KEY` and `JWT_SECRET_KEY` values before deployment. Configure `DATABASE_URL` and any optional integrations in this backend `.env`; do not place private credentials in the frontend. The environment template contains development-only values and empty optional integration credentials.
 
-For browser maps, set `GOOGLE_MAPS_BROWSER_API_KEY` (or the legacy `GOOGLE_MAPS_API_KEY`) to a Google Maps JavaScript API key restricted to the deployed site referrer and the Maps JavaScript API. The public `/api/v1/maps/config` endpoint returns this browser key to the frontend; it never returns `GOOGLE_MAPS_SERVER_API_KEY`.
+Parcel quote signing is disabled while the default development `SECRET_KEY` is in use. Set a high-entropy secret before enabling production bookings.
+
+For interactive maps and Places search, set `GOOGLE_MAPS_BROWSER_API_KEY` to a Google Maps JavaScript API key restricted to the deployed site referrer and the Maps JavaScript API (including Places API (New) for address suggestions). Parcel route quotes use `GOOGLE_MAPS_SERVER_API_KEY` (or the legacy server-side `GOOGLE_MAPS_API_KEY`) for the Directions API. The public `/api/v1/maps/config` endpoint returns only the browser-restricted key; it never returns either server-side key. Keep the two keys separate and enable billing and the corresponding Maps APIs in Google Cloud.
+
+## Parcel delivery
+
+Customer accounts register through `/api/v1/auth/register` with `"role": "customer"`. Authenticated customers request a signed, ten-minute driving quote from `POST /api/v1/customer/route-quotes`, create an order through `POST /api/v1/customer/orders`, and read their order history/tracking through `/api/v1/customer/orders` and `/api/v1/customer/track/<order_reference>`. The backend calculates KSh 100 per driving mile and verifies the signed quote; client-supplied prices are ignored.
+
+Parcel requests are records in the existing `trips` table with `order_type="parcel"` and `trip_status="requested"`. Approved online drivers can poll `GET /api/v1/trips/available`, claim a request with `POST /api/v1/trips/<id>/accept`, and advance it using `PATCH /api/v1/trips/<id>/status`. Apply the additive schema change before deploying:
+
+```bash
+flask --app run db upgrade
+```
+
+Customer tracking polls the existing trip record every 15 seconds; driver phone numbers and live GPS positions are not exposed by the customer tracking API.
 
 ## Run locally
 

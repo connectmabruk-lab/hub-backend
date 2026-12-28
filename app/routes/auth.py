@@ -23,7 +23,9 @@ def _require_fields(data, fields):
 @auth_bp.post("/auth/register")
 @limiter.limit("10/minute")
 def register():
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return error_response("validation_error", "A valid JSON registration is required", 400)
     err = _require_fields(data, ["email", "password", "full_name"])
     if err:
         return err
@@ -32,31 +34,42 @@ def register():
         return error_response("validation_error", "Invalid email address", 400)
     if not validate_password(data["password"]):
         return error_response("validation_error", "Password must be at least 6 characters", 400)
+    role = data.get("role", "driver")
+    if role not in ("driver", "customer"):
+        return error_response("validation_error", "Unsupported account type", 400)
+    phone_number = (data.get("phone_number") or "").strip() or None
+    if phone_number and not validate_phone(phone_number):
+        return error_response("validation_error", "Invalid phone number", 400)
     if User.query.filter_by(email=email).first():
         return error_response("already_exists", "Email already registered", 409)
     user = User(
         email=email,
         password_hash=generate_password_hash(data["password"]),
-        role="driver",
+        role=role,
+        full_name=data["full_name"].strip(),
+        phone_number=phone_number,
         account_status="active",
     )
     db.session.add(user)
     db.session.flush()
-    driver = Driver(
-        user_id=user.id,
-        full_name=data["full_name"].strip(),
-        phone_number=data.get("phone_number", "").strip() or None,
-        verification_status="pending",
-        availability_status="offline",
-    )
-    db.session.add(driver)
+    driver = None
+    if role == "driver":
+        driver = Driver(
+            user_id=user.id,
+            full_name=data["full_name"].strip(),
+            phone_number=phone_number,
+            verification_status="pending",
+            availability_status="offline",
+        )
+        db.session.add(driver)
     db.session.commit()
-    log_audit(None, "driver_register", "driver", driver.id, {"email": email})
+    if driver:
+        log_audit(None, "driver_register", "driver", driver.id, {"email": email})
     access_token = create_access_token(identity=str(user.id))
     refresh_token = create_refresh_token(identity=str(user.id))
     return success_response({
         "user": user.to_dict(),
-        "driver": driver.to_dict(),
+        "driver": driver.to_dict() if driver else None,
         "access_token": access_token,
         "refresh_token": refresh_token,
     }, "Registration successful", 201)

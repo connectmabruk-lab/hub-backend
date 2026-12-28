@@ -54,6 +54,7 @@ def create_app(config_object=Config):
     from app.routes.auth import auth_bp
     from app.routes.driver import driver_bp
     from app.routes.trips import trips_bp
+    from app.routes.customer import customer_bp
     from app.routes.earnings import earnings_bp
     from app.routes.quests import quests_bp
     from app.routes.notifications import notifications_bp
@@ -67,6 +68,7 @@ def create_app(config_object=Config):
     app.register_blueprint(auth_bp, url_prefix="/api/v1")
     app.register_blueprint(driver_bp, url_prefix="/api/v1")
     app.register_blueprint(trips_bp, url_prefix="/api/v1")
+    app.register_blueprint(customer_bp, url_prefix="/api/v1")
     app.register_blueprint(earnings_bp, url_prefix="/api/v1")
     app.register_blueprint(quests_bp, url_prefix="/api/v1")
     app.register_blueprint(notifications_bp, url_prefix="/api/v1")

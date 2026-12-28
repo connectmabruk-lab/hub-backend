@@ -36,8 +36,8 @@ class Config:
 
     # Third-party credentials (kept server-side only)
     GOOGLE_MAPS_API_KEY = os.environ.get("GOOGLE_MAPS_API_KEY", "")
-    GOOGLE_MAPS_BROWSER_API_KEY = os.environ.get("GOOGLE_MAPS_BROWSER_API_KEY") or GOOGLE_MAPS_API_KEY
-    GOOGLE_MAPS_SERVER_API_KEY = os.environ.get("GOOGLE_MAPS_SERVER_API_KEY", "")
+    GOOGLE_MAPS_BROWSER_API_KEY = os.environ.get("GOOGLE_MAPS_BROWSER_API_KEY", "")
+    GOOGLE_MAPS_SERVER_API_KEY = os.environ.get("GOOGLE_MAPS_SERVER_API_KEY") or GOOGLE_MAPS_API_KEY
     GOOGLE_MAPS_MAP_ID = os.environ.get("GOOGLE_MAPS_MAP_ID", "")
     GOOGLE_MAPS_ENABLED = bool(GOOGLE_MAPS_BROWSER_API_KEY or GOOGLE_MAPS_SERVER_API_KEY)
 

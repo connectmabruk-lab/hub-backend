@@ -13,7 +13,10 @@ class Trip(db.Model):
     __tablename__ = "trips"
 
     id = db.Column(db.Integer, primary_key=True)
-    driver_id = db.Column(db.Integer, db.ForeignKey("drivers.id", ondelete="CASCADE"), nullable=False, index=True)
+    driver_id = db.Column(db.Integer, db.ForeignKey("drivers.id", ondelete="SET NULL"), nullable=True, index=True)
+    customer_id = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    order_reference = db.Column(db.String(32), nullable=True)
+    order_type = db.Column(db.String(20), nullable=False, default="ride", index=True)
     pickup_location = db.Column(db.String(255), nullable=False)
     destination = db.Column(db.String(255), nullable=False)
     pickup_latitude = db.Column(db.Numeric(10, 7), nullable=True)
@@ -22,21 +25,46 @@ class Trip(db.Model):
     destination_longitude = db.Column(db.Numeric(10, 7), nullable=True)
     trip_status = db.Column(db.String(50), nullable=False, default="requested", index=True)
     fare_amount_cents = db.Column(db.BigInteger, nullable=False, default=0)
+    route_distance_meters = db.Column(db.Integer, nullable=True)
+    distance_miles = db.Column(db.Numeric(10, 4), nullable=True)
+    rate_per_mile_ksh = db.Column(db.Numeric(8, 2), nullable=True)
+    delivery_fee_ksh = db.Column(db.Integer, nullable=True)
+    route_duration_seconds = db.Column(db.Integer, nullable=True)
+    route_polyline = db.Column(db.Text, nullable=True)
+    parcel_category = db.Column(db.String(80), nullable=True)
+    parcel_weight_kg = db.Column(db.Numeric(18, 6), nullable=True)
+    parcel_description = db.Column(db.Text, nullable=True)
+    is_fragile = db.Column(db.Boolean, nullable=False, default=False)
+    sender_name = db.Column(db.String(255), nullable=True)
+    sender_phone = db.Column(db.String(50), nullable=True)
+    recipient_name = db.Column(db.String(255), nullable=True)
+    recipient_phone = db.Column(db.String(50), nullable=True)
+    pickup_instructions = db.Column(db.Text, nullable=True)
+    delivery_instructions = db.Column(db.Text, nullable=True)
+    idempotency_key = db.Column(db.String(100), nullable=True)
     started_at = db.Column(db.DateTime, nullable=True)
     completed_at = db.Column(db.DateTime, nullable=True)
     created_at = db.Column(db.DateTime, default=utcnow, nullable=False)
 
     driver = db.relationship("Driver", back_populates="trips")
+    customer = db.relationship("User", foreign_keys=[customer_id])
     earnings = db.relationship("Earnings", back_populates="trip", cascade="all, delete-orphan")
 
     __table_args__ = (
         db.Index("ix_trips_driver_status", "driver_id", "trip_status"),
+        db.Index("ix_trips_customer_created", "customer_id", "created_at"),
+        db.Index("ix_trips_queue", "order_type", "trip_status", "driver_id"),
+        db.UniqueConstraint("order_reference", name="uq_trips_order_reference"),
+        db.UniqueConstraint("customer_id", "idempotency_key", name="uq_trip_customer_idempotency"),
     )
 
     def to_dict(self):
         return {
             "id": self.id,
             "driver_id": self.driver_id,
+            "customer_id": self.customer_id,
+            "order_reference": self.order_reference,
+            "order_type": self.order_type,
             "pickup_location": self.pickup_location,
             "destination": self.destination,
             "pickup_latitude": float(self.pickup_latitude) if self.pickup_latitude is not None else None,
@@ -45,6 +73,22 @@ class Trip(db.Model):
             "destination_longitude": float(self.destination_longitude) if self.destination_longitude is not None else None,
             "trip_status": self.trip_status,
             "fare_amount_cents": self.fare_amount_cents,
+            "route_distance_meters": self.route_distance_meters,
+            "distance_miles": float(self.distance_miles) if self.distance_miles is not None else None,
+            "rate_per_mile_ksh": float(self.rate_per_mile_ksh) if self.rate_per_mile_ksh is not None else None,
+            "delivery_fee_ksh": self.delivery_fee_ksh,
+            "route_duration_seconds": self.route_duration_seconds,
+            "route_polyline": self.route_polyline,
+            "parcel_category": self.parcel_category,
+            "parcel_weight_kg": float(self.parcel_weight_kg) if self.parcel_weight_kg is not None else None,
+            "parcel_description": self.parcel_description,
+            "is_fragile": self.is_fragile,
+            "sender_name": self.sender_name,
+            "sender_phone": self.sender_phone,
+            "recipient_name": self.recipient_name,
+            "recipient_phone": self.recipient_phone,
+            "pickup_instructions": self.pickup_instructions,
+            "delivery_instructions": self.delivery_instructions,
             "started_at": self.started_at.isoformat() if self.started_at else None,
             "completed_at": self.completed_at.isoformat() if self.completed_at else None,
             "created_at": self.created_at.isoformat() if self.created_at else None,
