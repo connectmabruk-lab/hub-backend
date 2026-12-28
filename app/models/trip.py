@@ -6,7 +6,12 @@ def utcnow():
     return datetime.now(timezone.utc)
 
 
-TRIP_STATUSES = ("requested", "accepted", "arrived", "picked_up", "in_progress", "completed", "cancelled")
+TRIP_STATUSES = (
+    "requested", "pending_negotiation", "awaiting_operator", "counteroffered",
+    "awaiting_driver", "driver_assigned", "pickup_in_progress", "accepted",
+    "arrived", "picked_up", "in_transit", "in_progress", "delivered",
+    "completed", "cancelled",
+)
 
 
 class Trip(db.Model):
@@ -29,6 +34,11 @@ class Trip(db.Model):
     distance_miles = db.Column(db.Numeric(10, 4), nullable=True)
     rate_per_mile_ksh = db.Column(db.Numeric(8, 2), nullable=True)
     delivery_fee_ksh = db.Column(db.Integer, nullable=True)
+    original_delivery_fee_ksh = db.Column(db.Integer, nullable=True)
+    agreed_delivery_fee_ksh = db.Column(db.Integer, nullable=True)
+    negotiation_status = db.Column(db.String(30), nullable=True)
+    confirmed_at = db.Column(db.DateTime, nullable=True)
+    parcel_photo_url = db.Column(db.String(1000), nullable=True)
     route_duration_seconds = db.Column(db.Integer, nullable=True)
     route_polyline = db.Column(db.Text, nullable=True)
     parcel_category = db.Column(db.String(80), nullable=True)
@@ -49,6 +59,12 @@ class Trip(db.Model):
     driver = db.relationship("Driver", back_populates="trips")
     customer = db.relationship("User", foreign_keys=[customer_id])
     earnings = db.relationship("Earnings", back_populates="trip", cascade="all, delete-orphan")
+    negotiation_events = db.relationship(
+        "ParcelNegotiationEvent",
+        back_populates="trip",
+        cascade="all, delete-orphan",
+        order_by="ParcelNegotiationEvent.created_at, ParcelNegotiationEvent.id",
+    )
 
     __table_args__ = (
         db.Index("ix_trips_driver_status", "driver_id", "trip_status"),
@@ -77,6 +93,11 @@ class Trip(db.Model):
             "distance_miles": float(self.distance_miles) if self.distance_miles is not None else None,
             "rate_per_mile_ksh": float(self.rate_per_mile_ksh) if self.rate_per_mile_ksh is not None else None,
             "delivery_fee_ksh": self.delivery_fee_ksh,
+            "original_delivery_fee_ksh": self.original_delivery_fee_ksh,
+            "agreed_delivery_fee_ksh": self.agreed_delivery_fee_ksh,
+            "negotiation_status": self.negotiation_status,
+            "confirmed_at": self.confirmed_at.isoformat() if self.confirmed_at else None,
+            "parcel_photo_url": self.parcel_photo_url,
             "route_duration_seconds": self.route_duration_seconds,
             "route_polyline": self.route_polyline,
             "parcel_category": self.parcel_category,

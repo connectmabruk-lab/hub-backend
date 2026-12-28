@@ -7,6 +7,7 @@ from app.models.trip import Trip
 from app.utils.responses import success_response, error_response, paginate
 from app.security.decorators import require_driver
 from datetime import datetime, timezone
+from sqlalchemy import and_, or_
 
 trips_bp = Blueprint("trips", __name__)
 
@@ -55,10 +56,13 @@ def available_trips():
         return error_response("forbidden", "Approved drivers can accept delivery requests.", 403)
     if driver.availability_status != "online":
         return error_response("conflict", "Go online to view available delivery requests.", 409)
-    query = Trip.query.filter_by(
-        driver_id=None,
-        order_type="parcel",
-        trip_status="requested",
+    query = Trip.query.filter(
+        Trip.driver_id.is_(None),
+        Trip.order_type == "parcel",
+        or_(
+            Trip.trip_status == "awaiting_driver",
+            and_(Trip.trip_status == "requested", Trip.negotiation_status == "confirmed"),
+        ),
     ).order_by(Trip.created_at.asc())
     return success_response(paginate(query, request.args.get("page", 1), request.args.get("per_page", 20)))
 
@@ -75,16 +79,19 @@ def accept_trip(trip_id):
     locked_driver = Driver.query.filter_by(id=driver.id).with_for_update().first()
     if not locked_driver or locked_driver.availability_status != "online":
         return error_response("conflict", "Go online before accepting a delivery.", 409)
-    order = Trip.query.filter_by(
-        id=trip_id,
-        order_type="parcel",
-        driver_id=None,
-        trip_status="requested",
+    order = Trip.query.filter(
+        Trip.id == trip_id,
+        Trip.order_type == "parcel",
+        Trip.driver_id.is_(None),
+        or_(
+            Trip.trip_status == "awaiting_driver",
+            and_(Trip.trip_status == "requested", Trip.negotiation_status == "confirmed"),
+        ),
     ).with_for_update().first()
     if not order:
         return error_response("conflict", "This delivery is no longer available.", 409)
     order.driver_id = locked_driver.id
-    order.trip_status = "accepted"
+    order.trip_status = "driver_assigned" if order.trip_status == "awaiting_driver" else "accepted"
     locked_driver.availability_status = "busy"
     db.session.commit()
     return success_response({"trip": order.to_dict()}, "Delivery accepted")
@@ -102,18 +109,25 @@ def update_trip_status(trip_id):
 
     next_status = (request.get_json(silent=True) or {}).get("trip_status")
     allowed = {
+        "driver_assigned": {"pickup_in_progress", "cancelled"},
+        "pickup_in_progress": {"picked_up", "cancelled"},
         "accepted": {"arrived", "cancelled"},
         "arrived": {"picked_up", "cancelled"},
-        "picked_up": {"in_progress", "cancelled"},
+        "picked_up": {"in_transit", "in_progress", "cancelled"},
+        "in_transit": {"delivered", "cancelled"},
         "in_progress": {"completed", "cancelled"},
     }
+    if order.trip_status == "picked_up" and order.negotiation_status == "agreed":
+        allowed["picked_up"] = {"in_transit", "cancelled"}
+    elif order.trip_status == "picked_up":
+        allowed["picked_up"] = {"in_progress", "cancelled"}
     if next_status not in allowed.get(order.trip_status, set()):
         return error_response("validation_error", "Invalid trip status transition.", 400)
     order.trip_status = next_status
     now = datetime.now(timezone.utc)
-    if next_status == "in_progress" and not order.started_at:
+    if next_status in ("in_progress", "in_transit") and not order.started_at:
         order.started_at = now
-    if next_status in ("completed", "cancelled"):
+    if next_status in ("completed", "delivered", "cancelled"):
         order.completed_at = now
         driver.availability_status = "online"
     db.session.commit()

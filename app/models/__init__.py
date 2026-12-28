@@ -8,6 +8,7 @@ from app.models.notification import Notification
 from app.models.app_settings import AppSettings
 from app.models.audit_log import AuditLog
 from app.models.announcement import Announcement
+from app.models.parcel_negotiation_event import ParcelNegotiationEvent
 
 __all__ = [
     "User",
@@ -20,4 +21,5 @@ __all__ = [
     "AppSettings",
     "AuditLog",
     "Announcement",
+    "ParcelNegotiationEvent",
 ]

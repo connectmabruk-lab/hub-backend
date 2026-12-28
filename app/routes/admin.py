@@ -1,4 +1,4 @@
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, request, jsonify, g
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from app.extensions import db
 from app.models.user import User
@@ -9,6 +9,11 @@ from app.models.quest import Quest
 from app.models.announcement import Announcement
 from app.models.app_settings import AppSettings
 from app.models.audit_log import AuditLog
+from app.services.parcel_negotiation import (
+    ParcelNegotiationError,
+    negotiation_snapshot,
+    process_negotiation_action,
+)
 from app.security.decorators import require_admin, require_permission
 from app.utils.responses import success_response, error_response, paginate
 from app.services.audit_service import log_audit
@@ -166,6 +171,61 @@ def admin_trips():
     page = request.args.get("page", 1)
     per_page = request.args.get("per_page", 20)
     return success_response(paginate(query, page, per_page))
+
+
+@admin_bp.get("/admin/parcels")
+@require_permission("trips:read")
+def admin_parcels():
+    query = Trip.query.filter_by(order_type="parcel").order_by(Trip.created_at.desc())
+    raw_page = request.args.get("page")
+    raw_per_page = request.args.get("per_page")
+    page = 1 if raw_page is None else request.args.get("page", type=int)
+    per_page = 20 if raw_per_page is None else request.args.get("per_page", type=int)
+    if page is None or per_page is None:
+        return error_response("validation_error", "Page values must be whole numbers.", 400)
+    page = max(1, page)
+    per_page = min(100, max(1, per_page))
+    pagination = query.paginate(page=page, per_page=per_page, error_out=False)
+    return success_response({
+        "items": [{
+            "order": trip.to_dict(),
+            "negotiation": negotiation_snapshot(trip),
+            "customer": trip.customer.to_dict() if trip.customer else None,
+            "driver": trip.driver.to_dict() if trip.driver else None,
+        } for trip in pagination.items],
+        "page": pagination.page,
+        "per_page": pagination.per_page,
+        "total": pagination.total,
+        "pages": pagination.pages,
+        "has_next": pagination.has_next,
+        "has_prev": pagination.has_prev,
+    })
+
+
+@admin_bp.post("/admin/parcels/<int:trip_id>/negotiations")
+@require_permission("trips:write")
+def update_parcel_negotiation(trip_id):
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return error_response("validation_error", "A valid negotiation action is required.", 400)
+    user = g.current_user
+    try:
+        trip, negotiation, message = process_negotiation_action(
+            trip_id, user, "operator", data.get("action"), data.get("amount_ksh")
+        )
+    except ParcelNegotiationError as error:
+        return error_response(error.code, str(error), error.status)
+    log_audit(
+        user,
+        f"parcel_negotiation_{data['action']}",
+        "trip",
+        trip.id,
+        {"amount_ksh": data.get("amount_ksh")},
+    )
+    return success_response({
+        "order": trip.to_dict(),
+        "negotiation": negotiation,
+    }, message)
 
 
 # ---------- Earnings ----------

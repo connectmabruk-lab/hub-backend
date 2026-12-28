@@ -10,9 +10,16 @@ from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db, limiter
 from app.models.driver import Driver
+from app.models.parcel_negotiation_event import ParcelNegotiationEvent
 from app.models.trip import Trip
 from app.models.user import User
 from app.services.delivery_service import DeliveryRouteError, calculate_delivery_quote, valid_coordinates
+from app.services.parcel_negotiation import (
+    ParcelNegotiationError,
+    negotiation_snapshot,
+    parse_offer_amount,
+    process_negotiation_action,
+)
 from app.utils.responses import error_response, paginate, success_response
 
 customer_bp = Blueprint("customer", __name__)
@@ -124,7 +131,10 @@ def create_order():
 
     existing = Trip.query.filter_by(customer_id=user.id, idempotency_key=idempotency_key).first()
     if existing:
-        return success_response({"order": existing.to_dict()}, "Order already placed", 200)
+        return success_response({
+            "order": existing.to_dict(),
+            "negotiation": negotiation_snapshot(existing),
+        }, "Order already placed", 200)
 
     serializer = _quote_serializer()
     if not serializer:
@@ -153,6 +163,9 @@ def create_order():
         return error_response("validation_error", "Select a valid parcel category.", 400)
     if not weight.is_finite() or weight <= 0:
         return error_response("validation_error", "Enter a parcel weight greater than zero.", 400)
+    proposed_price = parse_offer_amount(data.get("proposed_price_ksh", quote_data["delivery_fee_ksh"]))
+    if proposed_price is None:
+        return error_response("validation_error", "Enter a whole-number offer between KSh 1 and KSh 1,000,000.", 400)
 
     sender_name_value = data.get("sender_name") or user.full_name or ""
     recipient_name_value = data.get("recipient_name") or ""
@@ -176,6 +189,17 @@ def create_order():
         return error_response("validation_error", "Enter a recipient name and valid Kenyan phone number.", 400)
     if not delivery_instructions or len(delivery_instructions) > 4000:
         return error_response("validation_error", "Enter delivery instructions (up to 4,000 characters).", 400)
+    parcel_photo_url = data.get("parcel_photo_url")
+    cloudinary_prefix = (
+        f"https://res.cloudinary.com/{current_app.config.get('CLOUDINARY_CLOUD_NAME', '')}/image/upload/"
+    )
+    if parcel_photo_url is not None and (
+        not isinstance(parcel_photo_url, str)
+        or len(parcel_photo_url) > 1000
+        or not current_app.config.get("CLOUDINARY_CLOUD_NAME")
+        or not parcel_photo_url.startswith(cloudinary_prefix)
+    ):
+        return error_response("validation_error", "The parcel photo upload is invalid.", 400)
 
     order = Trip(
         driver_id=None,
@@ -188,12 +212,15 @@ def create_order():
         pickup_longitude=route_payload["pickup_longitude"],
         destination_latitude=route_payload["destination_latitude"],
         destination_longitude=route_payload["destination_longitude"],
-        trip_status="requested",
+        trip_status="pending_negotiation",
         fare_amount_cents=int(quote_data["delivery_fee_ksh"]) * 100,
         route_distance_meters=int(quote_data["distance_meters"]),
         distance_miles=Decimal(quote_data["distance_miles"]),
         rate_per_mile_ksh=Decimal(quote_data["rate_per_mile_ksh"]),
         delivery_fee_ksh=int(quote_data["delivery_fee_ksh"]),
+        original_delivery_fee_ksh=int(quote_data["delivery_fee_ksh"]),
+        negotiation_status="awaiting_operator",
+        parcel_photo_url=parcel_photo_url,
         route_duration_seconds=int(quote_data["duration_seconds"]),
         route_polyline=quote_data["route_polyline"],
         parcel_category=category,
@@ -210,14 +237,28 @@ def create_order():
     )
     db.session.add(order)
     try:
+        db.session.flush()
+        db.session.add(ParcelNegotiationEvent(
+            trip_id=order.id,
+            actor_user_id=user.id,
+            actor_role="customer",
+            action="offer",
+            amount_ksh=proposed_price,
+        ))
         db.session.commit()
     except IntegrityError:
         db.session.rollback()
         existing = Trip.query.filter_by(customer_id=user.id, idempotency_key=idempotency_key).first()
         if existing:
-            return success_response({"order": existing.to_dict()}, "Order already placed", 200)
+            return success_response({
+                "order": existing.to_dict(),
+                "negotiation": negotiation_snapshot(existing),
+            }, "Order already placed", 200)
         raise
-    return success_response({"order": order.to_dict()}, "Parcel order placed", 201)
+    return success_response({
+        "order": order.to_dict(),
+        "negotiation": negotiation_snapshot(order),
+    }, "Parcel request sent for price review", 201)
 
 
 @customer_bp.get("/customer/orders")
@@ -243,7 +284,30 @@ def get_order(order_id):
     return success_response({
         "order": order.to_dict(),
         "driver": _public_driver(driver),
+        "negotiation": negotiation_snapshot(order),
     })
+
+
+@customer_bp.post("/customer/orders/<int:order_id>/negotiations")
+@jwt_required()
+@limiter.limit("30/minute")
+def update_order_negotiation(order_id):
+    user = _current_customer()
+    if not user:
+        return error_response("forbidden", "Customer account required", 403)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return error_response("validation_error", "A valid negotiation action is required.", 400)
+    try:
+        updated, negotiation, message = process_negotiation_action(
+            order_id, user, "customer", data.get("action"), data.get("amount_ksh")
+        )
+    except ParcelNegotiationError as error:
+        return error_response(error.code, str(error), error.status)
+    return success_response({
+        "order": updated.to_dict(),
+        "negotiation": negotiation,
+    }, message)
 
 
 @customer_bp.get("/customer/track/<string:order_reference>")
@@ -260,7 +324,11 @@ def track_order(order_reference):
     if not order:
         return error_response("not_found", "Delivery not found", 404)
     driver = db.session.get(Driver, order.driver_id) if order.driver_id else None
-    return success_response({"order": order.to_dict(), "driver": _public_driver(driver)})
+    return success_response({
+        "order": order.to_dict(),
+        "driver": _public_driver(driver),
+        "negotiation": negotiation_snapshot(order),
+    })
 
 
 def _public_driver(driver):
