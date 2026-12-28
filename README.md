@@ -12,6 +12,8 @@ cp .env.example .env
 
 Set unique `SECRET_KEY` and `JWT_SECRET_KEY` values before deployment. Configure `DATABASE_URL` and any optional integrations in this backend `.env`; do not place private credentials in the frontend. The environment template contains development-only values and empty optional integration credentials.
 
+For browser maps, set `GOOGLE_MAPS_BROWSER_API_KEY` (or the legacy `GOOGLE_MAPS_API_KEY`) to a Google Maps JavaScript API key restricted to the deployed site referrer and the Maps JavaScript API. The public `/api/v1/maps/config` endpoint returns this browser key to the frontend; it never returns `GOOGLE_MAPS_SERVER_API_KEY`.
+
 ## Run locally
 
 ```bash
