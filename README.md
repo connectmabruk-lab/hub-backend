@@ -26,6 +26,8 @@ Parcel requests are records in the existing `trips` table with `order_type="parc
 flask --app run db upgrade
 ```
 
+For a single-instance Render Free service without a pre-deploy command or shell, set the service's Start Command to `./start.sh`. It applies pending migrations before starting Gunicorn. Use a pre-deploy command or a one-off migration job instead when running multiple instances.
+
 Customer tracking polls the existing trip record every 15 seconds; driver phone numbers and live GPS positions are not exposed by the customer tracking API.
 
 ## Run locally
