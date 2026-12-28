@@ -18,6 +18,16 @@ def _current_driver():
     return user, user.driver if user else None
 
 
+def _chart_label(value, hourly):
+    if hourly:
+        return f"{int(value):02d}:00"
+    return value.isoformat() if hasattr(value, "isoformat") else str(value)
+
+
+def _chart_group_expression(hourly):
+    return extract("hour", Earnings.created_at) if hourly else func.date(Earnings.created_at)
+
+
 @earnings_bp.get("/earnings")
 @jwt_required()
 def list_earnings():
@@ -64,32 +74,23 @@ def chart():
         start = now.replace(hour=0, minute=0, second=0, microsecond=0)
         from datetime import timedelta
         start = start - timedelta(days=6)
-        group = func.strftime("%Y-%m-%d", Earnings.created_at)
-        rows = db.session.query(
-            group, func.coalesce(func.sum(Earnings.net_amount_cents), 0)
-        ).filter(
-            Earnings.driver_id == driver.id,
-            Earnings.created_at >= start,
-        ).group_by(group).order_by(group).all()
-        data = [{"label": r[0], "net_amount_cents": int(r[1] or 0)} for r in rows]
     elif range_param == "month":
         start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        group = func.strftime("%Y-%m-%d", Earnings.created_at)
-        rows = db.session.query(
-            group, func.coalesce(func.sum(Earnings.net_amount_cents), 0)
-        ).filter(
-            Earnings.driver_id == driver.id,
-            Earnings.created_at >= start,
-        ).group_by(group).order_by(group).all()
-        data = [{"label": r[0], "net_amount_cents": int(r[1] or 0)} for r in rows]
     else:
         start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        group = func.strftime("%H:00", Earnings.created_at)
-        rows = db.session.query(
-            group, func.coalesce(func.sum(Earnings.net_amount_cents), 0)
-        ).filter(
-            Earnings.driver_id == driver.id,
-            Earnings.created_at >= start,
-        ).group_by(group).order_by(group).all()
-        data = [{"label": r[0], "net_amount_cents": int(r[1] or 0)} for r in rows]
+    hourly = range_param not in ("week", "month")
+    group = _chart_group_expression(hourly)
+    rows = db.session.query(
+        group, func.coalesce(func.sum(Earnings.net_amount_cents), 0)
+    ).filter(
+        Earnings.driver_id == driver.id,
+        Earnings.created_at >= start,
+    ).group_by(group).order_by(group).all()
+    data = [
+        {
+            "label": _chart_label(row[0], hourly),
+            "net_amount_cents": int(row[1] or 0),
+        }
+        for row in rows
+    ]
     return success_response({"range": range_param, "data": data})
