@@ -198,7 +198,7 @@ def test_google_routes_compute_quote_uses_driving_meters_and_private_api_header(
 
     monkeypatch.setattr(delivery_service, "urlopen", mock_urlopen)
     with client.application.app_context():
-        current_app.config["GOOGLE_MAPS_SERVER_API_KEY"] = "server-secret"
+        current_app.config["GOOGLE_MAPS_API_KEY"] = "server-secret"
         quote = delivery_service.calculate_delivery_quote(-1.28, 36.81, -1.27, 36.82)
     assert len(requests) == 1
     assert requests[0].full_url == "https://routes.googleapis.com/directions/v2:computeRoutes"
@@ -238,7 +238,7 @@ def test_google_places_details_resolves_verified_location_with_server_key(client
 
     monkeypatch.setattr(delivery_service, "urlopen", mock_urlopen)
     with client.application.app_context():
-        current_app.config["GOOGLE_MAPS_SERVER_API_KEY"] = "server-secret"
+        current_app.config["GOOGLE_MAPS_API_KEY"] = "server-secret"
         place = delivery_service.resolve_google_place("requested-place-id")
 
     assert len(requests) == 1
@@ -276,7 +276,7 @@ def test_google_places_reports_billing_error_without_provider_details(client, mo
 
     monkeypatch.setattr(delivery_service, "urlopen", mock_urlopen)
     with client.application.app_context():
-        current_app.config["GOOGLE_MAPS_SERVER_API_KEY"] = "server-secret"
+        current_app.config["GOOGLE_MAPS_API_KEY"] = "server-secret"
         with pytest.raises(delivery_service.DeliveryRouteError) as raised:
             delivery_service.resolve_google_place("requested-place-id")
 
@@ -441,3 +441,208 @@ def test_customer_parcel_photo_upload_rejects_non_images_and_stores_valid_image(
     assert response.status_code == 201
     assert response.get_json()["data"]["url"].startswith("https://res.cloudinary.com/")
     assert stored["type"] == "image/png"
+
+
+def test_places_autocomplete_requires_authentication(client):
+    response = client.post("/api/v1/maps/places/autocomplete", json={"input": "Westlands"})
+    assert response.status_code == 401
+
+
+def test_places_autocomplete_uses_private_server_key_and_returns_normalized_suggestions(client, monkeypatch):
+    from flask import current_app
+    from app.services import delivery_service
+
+    class PlacesResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def read(self):
+            return json.dumps({"suggestions": [
+                {"placePrediction": {
+                    "placeId": "westlands-place-id",
+                    "text": {"text": "Westlands, Nairobi, Kenya"},
+                }},
+                {"queryPrediction": {"text": {"text": "ignored"}}},
+            ]}).encode()
+
+    requests = []
+
+    def mock_urlopen(request, timeout):
+        requests.append(request)
+        assert timeout == 10
+        return PlacesResponse()
+
+    monkeypatch.setattr(delivery_service, "urlopen", mock_urlopen)
+    access_token, _ = register_customer(client)
+    with client.application.app_context():
+        current_app.config["GOOGLE_MAPS_API_KEY"] = "server-secret"
+    response = client.post(
+        "/api/v1/maps/places/autocomplete",
+        json={"input": "Westlands"},
+        headers={"Authorization": f"Bearer {access_token}"},
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["data"]["suggestions"] == [{
+        "place_id": "westlands-place-id",
+        "text": "Westlands, Nairobi, Kenya",
+    }]
+    assert requests[0].full_url == "https://places.googleapis.com/v1/places:autocomplete"
+    assert requests[0].get_header("X-goog-api-key") == "server-secret"
+    assert requests[0].get_header("X-goog-fieldmask") == (
+        "suggestions.placePrediction.placeId,suggestions.placePrediction.text.text"
+    )
+    assert "server-secret" not in response.get_data(as_text=True)
+    assert json.loads(requests[0].data)["input"] == "Westlands"
+
+
+def test_places_autocomplete_rejects_invalid_query_before_google_request(client, monkeypatch):
+    from app.services import delivery_service
+
+    def unexpected_request(*args, **kwargs):
+        raise AssertionError("Invalid input must not be sent to Google.")
+
+    monkeypatch.setattr(delivery_service, "urlopen", unexpected_request)
+    access_token, _ = register_customer(client)
+    response = client.post(
+        "/api/v1/maps/places/autocomplete",
+        json={"input": "  "},
+        headers={"Authorization": f"Bearer {access_token}"},
+    )
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "validation_error"
+
+
+def test_place_details_endpoint_returns_verified_fields_without_credentials(client, monkeypatch):
+    from app.routes import maps
+
+    monkeypatch.setattr(maps, "resolve_google_place", lambda place_id: {
+        "place_id": place_id,
+        "display_name": "Westlands",
+        "address": "Westlands, Nairobi, Kenya",
+        "latitude": -1.2676,
+        "longitude": 36.8108,
+    })
+    access_token, _ = register_customer(client)
+    response = client.get(
+        "/api/v1/maps/places/details/westlands-place-id",
+        headers={"Authorization": f"Bearer {access_token}"},
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["data"] == {
+        "place_id": "westlands-place-id",
+        "display_name": "Westlands",
+        "address": "Westlands, Nairobi, Kenya",
+        "latitude": -1.2676,
+        "longitude": 36.8108,
+    }
+
+
+def test_static_map_proxy_keeps_key_server_side_and_returns_only_image_bytes(client, monkeypatch):
+    from flask import current_app
+    from app.services import delivery_service
+
+    class ImageHeaders:
+        @staticmethod
+        def get_content_type():
+            return "image/png"
+
+    class StaticMapResponse:
+        headers = ImageHeaders()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def read(self):
+            return b"\x89PNG\r\n\x1a\nmap-image"
+
+    requests = []
+
+    def mock_urlopen(request, timeout):
+        requests.append(request)
+        return StaticMapResponse()
+
+    monkeypatch.setattr(delivery_service, "urlopen", mock_urlopen)
+    access_token, _ = register_customer(client)
+    with client.application.app_context():
+        current_app.config["GOOGLE_MAPS_API_KEY"] = "server-secret"
+    response = client.get(
+        "/api/v1/maps/static?pickup_latitude=-1.28&pickup_longitude=36.81&destination_latitude=-1.27&destination_longitude=36.82&route_polyline=encoded",
+        headers={"Authorization": f"Bearer {access_token}"},
+    )
+
+    assert response.status_code == 200
+    assert response.mimetype == "image/png"
+    assert response.data == b"\x89PNG\r\n\x1a\nmap-image"
+    assert "server-secret" in requests[0].full_url
+    assert "server-secret" not in response.data.decode("latin-1")
+
+
+def test_reverse_geocode_rejects_out_of_range_coordinates(client, monkeypatch):
+    from app.services import delivery_service
+
+    def unexpected_request(*args, **kwargs):
+        raise AssertionError("Invalid coordinates must not be sent to Google.")
+
+    monkeypatch.setattr(delivery_service, "urlopen", unexpected_request)
+    access_token, _ = register_customer(client)
+    response = client.post(
+        "/api/v1/maps/places/reverse",
+        json={"latitude": 91, "longitude": 37},
+        headers={"Authorization": f"Bearer {access_token}"},
+    )
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "validation_error"
+
+
+def test_reverse_geocode_uses_server_credentials_and_returns_confirmed_place(client, monkeypatch):
+    from flask import current_app
+    from app.services import delivery_service
+
+    class GeocodingResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def read(self):
+            return json.dumps({
+                "status": "OK",
+                "results": [{
+                    "place_id": "current-place-id",
+                    "formatted_address": "Nairobi, Kenya",
+                }],
+            }).encode()
+
+    requests = []
+
+    def mock_urlopen(request, timeout):
+        requests.append(request)
+        return GeocodingResponse()
+
+    monkeypatch.setattr(delivery_service, "urlopen", mock_urlopen)
+    access_token, _ = register_customer(client)
+    with client.application.app_context():
+        current_app.config["GOOGLE_MAPS_API_KEY"] = "server-secret"
+    response = client.post(
+        "/api/v1/maps/places/reverse",
+        json={"latitude": -1.2864, "longitude": 36.8172},
+        headers={"Authorization": f"Bearer {access_token}"},
+    )
+
+    assert response.status_code == 200
+    place = response.get_json()["data"]
+    assert place["place_id"] == "current-place-id"
+    assert place["address"] == "Nairobi, Kenya"
+    assert place["latitude"] == -1.2864
+    assert place["longitude"] == 36.8172
+    assert "server-secret" in requests[0].full_url
+    assert "server-secret" not in response.get_data(as_text=True)

@@ -36,10 +36,7 @@ class Config:
 
     # Third-party credentials (kept server-side only)
     GOOGLE_MAPS_API_KEY = os.environ.get("GOOGLE_MAPS_API_KEY", "")
-    GOOGLE_MAPS_BROWSER_API_KEY = os.environ.get("GOOGLE_MAPS_BROWSER_API_KEY", "")
-    GOOGLE_MAPS_SERVER_API_KEY = os.environ.get("GOOGLE_MAPS_SERVER_API_KEY") or GOOGLE_MAPS_API_KEY
-    GOOGLE_MAPS_MAP_ID = os.environ.get("GOOGLE_MAPS_MAP_ID", "")
-    GOOGLE_MAPS_ENABLED = bool(GOOGLE_MAPS_BROWSER_API_KEY or GOOGLE_MAPS_SERVER_API_KEY)
+    GOOGLE_MAPS_ENABLED = bool(GOOGLE_MAPS_API_KEY)
 
     CLOUDINARY_CLOUD_NAME = os.environ.get("CLOUDINARY_CLOUD_NAME", "")
     CLOUDINARY_API_KEY = os.environ.get("CLOUDINARY_API_KEY", "")
@@ -76,8 +73,6 @@ class Config:
         return {
             "google_maps": {
                 "configured": cls.GOOGLE_MAPS_ENABLED,
-                "has_browser_key": bool(cls.GOOGLE_MAPS_BROWSER_API_KEY),
-                "has_server_key": bool(cls.GOOGLE_MAPS_SERVER_API_KEY),
             },
             "cloudinary": {"configured": cls.CLOUDINARY_ENABLED},
             "email": {"configured": cls.EMAIL_ENABLED},
