@@ -163,6 +163,14 @@ def create_order():
         or not isinstance(destination, dict)
     ):
         return error_response("invalid_quote", "The route quote does not match your selected locations.", 400)
+    try:
+        quoted_route_values = {
+            "distance_meters": int(quote_data["distance_meters"]),
+            "billable_miles": int(quote_data["billable_miles"]),
+            "delivery_fee_ksh": int(quote_data["delivery_fee_ksh"]),
+        }
+    except (KeyError, TypeError, ValueError):
+        return error_response("invalid_quote", "Recalculate the route before placing the order.", 400)
 
     category = data.get("parcel_category")
     try:
@@ -211,6 +219,22 @@ def create_order():
     ):
         return error_response("validation_error", "The parcel photo upload is invalid.", 400)
 
+    try:
+        current_route = calculate_delivery_quote(
+            pickup["latitude"],
+            pickup["longitude"],
+            destination["latitude"],
+            destination["longitude"],
+        )
+    except DeliveryRouteError as error:
+        return error_response(error.code, str(error), error.status)
+    if any(int(current_route[field]) != quoted_route_values[field] for field in quoted_route_values):
+        return error_response(
+            "route_changed",
+            "The route or delivery price changed. Recalculate the route before placing the order.",
+            409,
+        )
+
     order = Trip(
         driver_id=None,
         customer_id=user.id,
@@ -225,16 +249,17 @@ def create_order():
         destination_longitude=destination["longitude"],
         destination_place_id=destination["place_id"],
         trip_status="pending_negotiation",
-        fare_amount_cents=int(quote_data["delivery_fee_ksh"]) * 100,
-        route_distance_meters=int(quote_data["distance_meters"]),
-        distance_miles=Decimal(quote_data["distance_miles"]),
-        rate_per_mile_ksh=Decimal(quote_data["rate_per_mile_ksh"]),
-        delivery_fee_ksh=int(quote_data["delivery_fee_ksh"]),
-        original_delivery_fee_ksh=int(quote_data["delivery_fee_ksh"]),
+        fare_amount_cents=int(current_route["delivery_fee_ksh"]) * 100,
+        route_distance_meters=int(current_route["distance_meters"]),
+        distance_miles=Decimal(current_route["distance_miles"]),
+        billable_miles=int(current_route["billable_miles"]),
+        rate_per_mile_ksh=Decimal(current_route["rate_per_mile_ksh"]),
+        delivery_fee_ksh=int(current_route["delivery_fee_ksh"]),
+        original_delivery_fee_ksh=int(current_route["delivery_fee_ksh"]),
         negotiation_status="awaiting_operator",
         parcel_photo_url=parcel_photo_url,
-        route_duration_seconds=int(quote_data["duration_seconds"]),
-        route_polyline=quote_data["route_polyline"],
+        route_duration_seconds=int(current_route["duration_seconds"]),
+        route_polyline=current_route["route_polyline"],
         parcel_category=category,
         parcel_weight_kg=weight,
         parcel_description=description_value.strip()[:4000] or None,

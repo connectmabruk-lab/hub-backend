@@ -1,11 +1,10 @@
-from flask import Blueprint, current_app, jsonify, request, Response
+from flask import Blueprint, current_app, jsonify, request
 from flask_jwt_extended import jwt_required
 
 from app.extensions import limiter
 from app.services.delivery_service import (
     DeliveryRouteError,
     autocomplete_google_places,
-    fetch_static_route_map,
     resolve_google_place,
     reverse_geocode_google_location,
     valid_coordinates,
@@ -19,7 +18,6 @@ maps_bp = Blueprint("maps", __name__)
 def maps_config():
     return jsonify({
         "google_maps_enabled": bool(current_app.config.get("GOOGLE_MAPS_API_KEY")),
-        "offline_svg_available": True,
     })
 
 
@@ -49,8 +47,6 @@ def place_details(place_id):
     except DeliveryRouteError as error:
         return error_response(error.code, str(error), error.status)
     return success_response(place)
-
-
 @maps_bp.post("/maps/places/reverse")
 @jwt_required()
 @limiter.limit("20 per minute")
@@ -63,54 +59,3 @@ def reverse_geocode():
     except DeliveryRouteError as error:
         return error_response(error.code, str(error), error.status)
     return success_response(place)
-
-
-@maps_bp.get("/maps/static")
-@jwt_required()
-@limiter.limit("30 per minute")
-def static_map():
-    def read_point(prefix):
-        latitude = request.args.get(f"{prefix}_latitude")
-        longitude = request.args.get(f"{prefix}_longitude")
-        if latitude is None and longitude is None:
-            return None
-        if latitude is None or longitude is None or not valid_coordinates(latitude, longitude):
-            raise ValueError
-        return float(latitude), float(longitude)
-
-    try:
-        pickup = read_point("pickup")
-        destination = read_point("destination")
-    except (TypeError, ValueError):
-        return error_response("validation_error", "Map coordinates are invalid.", 400)
-
-    try:
-        image, content_type = fetch_static_route_map(
-            pickup,
-            destination,
-            request.args.get("route_polyline", ""),
-        )
-    except DeliveryRouteError as error:
-        return error_response(error.code, str(error), error.status)
-    response = Response(image, mimetype=content_type)
-    response.headers["Cache-Control"] = "private, max-age=300"
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    return response
-
-
-@maps_bp.get("/maps/static-city")
-@limiter.limit("10 per minute")
-def static_city_map():
-    try:
-        image, content_type = fetch_static_route_map(
-            None,
-            None,
-            "",
-            fixed_center=(-1.2864, 36.8172),
-        )
-    except DeliveryRouteError as error:
-        return error_response(error.code, str(error), error.status)
-    response = Response(image, mimetype=content_type)
-    response.headers["Cache-Control"] = "public, max-age=86400"
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    return response

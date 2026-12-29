@@ -34,6 +34,7 @@ class Trip(db.Model):
     fare_amount_cents = db.Column(db.BigInteger, nullable=False, default=0)
     route_distance_meters = db.Column(db.Integer, nullable=True)
     distance_miles = db.Column(db.Numeric(10, 4), nullable=True)
+    billable_miles = db.Column(db.Integer, nullable=True)
     rate_per_mile_ksh = db.Column(db.Numeric(8, 2), nullable=True)
     delivery_fee_ksh = db.Column(db.Integer, nullable=True)
     original_delivery_fee_ksh = db.Column(db.Integer, nullable=True)
@@ -95,6 +96,7 @@ class Trip(db.Model):
             "fare_amount_cents": self.fare_amount_cents,
             "route_distance_meters": self.route_distance_meters,
             "distance_miles": float(self.distance_miles) if self.distance_miles is not None else None,
+            "billable_miles": self.billable_miles,
             "rate_per_mile_ksh": float(self.rate_per_mile_ksh) if self.rate_per_mile_ksh is not None else None,
             "delivery_fee_ksh": self.delivery_fee_ksh,
             "original_delivery_fee_ksh": self.original_delivery_fee_ksh,

@@ -9,10 +9,7 @@ def test_maps_config_reports_server_configuration_without_exposing_key(monkeypat
 
     assert response.status_code == 200
     data = response.get_json()
-    assert data == {
-        "google_maps_enabled": True,
-        "offline_svg_available": True,
-    }
+    assert data == {"google_maps_enabled": True}
     assert "server-only-key" not in response.get_data(as_text=True)
     assert "google_maps_browser_api_key" not in data
 

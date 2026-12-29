@@ -101,16 +101,19 @@ def test_customer_order_uses_signed_server_quote_and_is_idempotent(client, monke
     monkeypatch.setattr(customer, "resolve_google_place", lambda place_id: places[place_id])
     route_calls = []
 
+    current_route = {
+        "distance_meters": 4023,
+        "distance_miles": "2.4998",
+        "billable_miles": 3,
+        "rate_per_mile_ksh": "100",
+        "delivery_fee_ksh": 300,
+        "duration_seconds": 900,
+        "route_polyline": "encoded-route",
+    }
+
     def calculate_route(*args):
         route_calls.append(args)
-        return {
-            "distance_meters": 4023,
-            "distance_miles": "2.5000",
-            "rate_per_mile_ksh": "100",
-            "delivery_fee_ksh": 250,
-            "duration_seconds": 900,
-            "route_polyline": "encoded-route",
-        }
+        return dict(current_route)
 
     monkeypatch.setattr(customer, "calculate_delivery_quote", calculate_route)
     access_token, user = register_customer(client)
@@ -122,6 +125,8 @@ def test_customer_order_uses_signed_server_quote_and_is_idempotent(client, monke
     assert quote["pickup"]["address"] == "Nairobi CBD, Kenya"
     assert quote["destination"]["display_name"] == "Westlands"
     assert route_calls == [(-1.2864, 36.8172, -1.2676, 36.8108)]
+    assert quote["billable_miles"] == 3
+    assert quote["delivery_fee_ksh"] == 300
 
     body = order_request(quote["quote_token"])
     body["delivery_fee_ksh"] = 1
@@ -133,18 +138,33 @@ def test_customer_order_uses_signed_server_quote_and_is_idempotent(client, monke
     assert order["customer_id"] == user["id"]
     assert order["driver_id"] is None
     assert order["trip_status"] == "pending_negotiation"
-    assert order["distance_miles"] == 2.5
-    assert order["delivery_fee_ksh"] == 250
-    assert order["original_delivery_fee_ksh"] == 250
+    assert order["distance_miles"] == 2.4998
+    assert order["billable_miles"] == 3
+    assert order["delivery_fee_ksh"] == 300
+    assert order["original_delivery_fee_ksh"] == 300
     assert order["pickup_latitude"] == -1.2864
     assert order["pickup_longitude"] == 36.8172
     assert order["pickup_place_id"] == "pickup-place-001"
-    assert order["fare_amount_cents"] == 25000
-    assert response.get_json()["data"]["negotiation"]["current_offer"]["amount_ksh"] == 250
+    assert order["fare_amount_cents"] == 30000
+    assert response.get_json()["data"]["negotiation"]["current_offer"]["amount_ksh"] == 300
+    assert len(route_calls) == 2
 
     repeated = client.post("/api/v1/customer/orders", json=body, headers=headers)
     assert repeated.status_code == 200
     assert repeated.get_json()["data"]["order"]["id"] == order["id"]
+    assert len(route_calls) == 2
+    current_route["distance_meters"] = 4828
+    current_route["distance_miles"] = "3.0000"
+    changed = client.post(
+        "/api/v1/customer/orders",
+        json=order_request(quote["quote_token"], "another-idempotency-key-001"),
+        headers=headers,
+    )
+    assert changed.status_code == 409
+    assert changed.get_json()["error"] == "route_changed"
+    with client.application.app_context():
+        from app.models.trip import Trip
+        assert Trip.query.count() == 1
 
 
 def test_quote_requires_two_distinct_selected_places(client):
@@ -206,7 +226,8 @@ def test_google_routes_compute_quote_uses_driving_meters_and_private_api_header(
     assert "server-secret" not in requests[0].full_url
     assert json.loads(requests[0].data)["travelMode"] == "DRIVE"
     assert quote["distance_meters"] == 4023
-    assert quote["delivery_fee_ksh"] == 250
+    assert quote["billable_miles"] == 3
+    assert quote["delivery_fee_ksh"] == 300
     assert quote["route_polyline"] == "route"
     assert quote["duration_seconds"] == 900
 
@@ -318,8 +339,9 @@ def test_parcel_requires_mutual_price_acceptance_before_driver_queue(client, mon
     }
     monkeypatch.setattr(customer, "resolve_google_place", lambda place_id: places[place_id])
     monkeypatch.setattr(customer, "calculate_delivery_quote", lambda *args: {
-        "distance_meters": 3219,
-        "distance_miles": "2.0000",
+        "distance_meters": 3218,
+        "distance_miles": "1.9996",
+        "billable_miles": 2,
         "rate_per_mile_ksh": "100",
         "delivery_fee_ksh": 200,
         "duration_seconds": 720,
@@ -540,49 +562,6 @@ def test_place_details_endpoint_returns_verified_fields_without_credentials(clie
         "latitude": -1.2676,
         "longitude": 36.8108,
     }
-
-
-def test_static_map_proxy_keeps_key_server_side_and_returns_only_image_bytes(client, monkeypatch):
-    from flask import current_app
-    from app.services import delivery_service
-
-    class ImageHeaders:
-        @staticmethod
-        def get_content_type():
-            return "image/png"
-
-    class StaticMapResponse:
-        headers = ImageHeaders()
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return None
-
-        def read(self):
-            return b"\x89PNG\r\n\x1a\nmap-image"
-
-    requests = []
-
-    def mock_urlopen(request, timeout):
-        requests.append(request)
-        return StaticMapResponse()
-
-    monkeypatch.setattr(delivery_service, "urlopen", mock_urlopen)
-    access_token, _ = register_customer(client)
-    with client.application.app_context():
-        current_app.config["GOOGLE_MAPS_API_KEY"] = "server-secret"
-    response = client.get(
-        "/api/v1/maps/static?pickup_latitude=-1.28&pickup_longitude=36.81&destination_latitude=-1.27&destination_longitude=36.82&route_polyline=encoded",
-        headers={"Authorization": f"Bearer {access_token}"},
-    )
-
-    assert response.status_code == 200
-    assert response.mimetype == "image/png"
-    assert response.data == b"\x89PNG\r\n\x1a\nmap-image"
-    assert "server-secret" in requests[0].full_url
-    assert "server-secret" not in response.data.decode("latin-1")
 
 
 def test_reverse_geocode_rejects_out_of_range_coordinates(client, monkeypatch):

@@ -2,7 +2,7 @@ import json
 import logging
 import math
 import re
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
@@ -19,7 +19,6 @@ GOOGLE_PLACES_AUTOCOMPLETE_FIELD_MASK = "suggestions.placePrediction.placeId,sug
 GOOGLE_ROUTES_URL = "https://routes.googleapis.com/directions/v2:computeRoutes"
 GOOGLE_ROUTES_FIELD_MASK = "routes.distanceMeters,routes.duration,routes.polyline.encodedPolyline"
 GOOGLE_GEOCODING_URL = "https://maps.googleapis.com/maps/api/geocode/json"
-GOOGLE_STATIC_MAPS_URL = "https://maps.googleapis.com/maps/api/staticmap"
 logger = logging.getLogger(__name__)
 
 
@@ -288,57 +287,21 @@ def reverse_geocode_google_location(latitude, longitude):
     }
 
 
-def fetch_static_route_map(pickup, destination, route_polyline, fixed_center=None):
-    api_key = _server_api_key()
-    if not api_key:
-        logger.error("Google Maps server key is not configured.")
-        raise DeliveryRouteError(
-            "google_maps_not_configured",
-            "Google Maps route previews are not configured.",
-            503,
-        )
-    if not pickup and not destination and not fixed_center:
-        raise DeliveryRouteError("invalid_location", "Select a location to preview the map.", 422)
-    if route_polyline and (len(route_polyline) > 10000 or "|" in route_polyline or not route_polyline.isascii()):
-        raise DeliveryRouteError("invalid_location", "The route preview is invalid.", 400)
-
-    parameters = [
-        ("size", "640x400"),
-        ("scale", "2"),
-        ("maptype", "roadmap"),
-        ("language", "en"),
-        ("region", "ke"),
-    ]
-    if fixed_center:
-        parameters.extend([
-            ("center", f"{fixed_center[0]},{fixed_center[1]}"),
-            ("zoom", "12"),
-        ])
-    if pickup:
-        parameters.append(("markers", f"color:green|label:P|{pickup[0]},{pickup[1]}"))
-    if destination:
-        parameters.append(("markers", f"color:red|label:D|{destination[0]},{destination[1]}"))
-    if route_polyline:
-        parameters.append(("path", f"weight:5|color:0xE59412FF|enc:{route_polyline}"))
-    parameters.append(("key", api_key))
-    request = Request(f"{GOOGLE_STATIC_MAPS_URL}?{urlencode(parameters)}", method="GET")
-    try:
-        with urlopen(request, timeout=10) as response:
-            content_type = response.headers.get_content_type()
-            image = response.read()
-    except HTTPError as error:
-        raise _provider_failure(error, "routes") from None
-    except (URLError, TimeoutError) as error:
-        raise _network_failure("Static Maps", error) from None
-
-    if not content_type.startswith("image/") or not image:
-        logger.warning("Google Static Maps returned an invalid response.")
-        raise DeliveryRouteError(
-            "google_invalid_response",
-            "Google Maps returned an invalid map preview. Please try again.",
-            503,
-        )
-    return image, content_type
+def calculate_delivery_pricing(distance_meters):
+    if not isinstance(distance_meters, int) or isinstance(distance_meters, bool) or distance_meters <= 0:
+        raise ValueError("Driving distance must be a positive whole number of meters.")
+    distance_miles = Decimal(distance_meters) / METERS_PER_MILE
+    billable_miles = max(
+        1,
+        int(distance_miles.to_integral_value(rounding=ROUND_CEILING)),
+    )
+    fee_ksh = billable_miles * int(RATE_PER_MILE_KSH)
+    return {
+        "distance_miles": str(distance_miles.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)),
+        "billable_miles": billable_miles,
+        "rate_per_mile_ksh": str(RATE_PER_MILE_KSH),
+        "delivery_fee_ksh": fee_ksh,
+    }
 
 
 def calculate_delivery_quote(pickup_latitude, pickup_longitude, destination_latitude, destination_longitude):
@@ -409,13 +372,10 @@ def calculate_delivery_quote(pickup_latitude, pickup_longitude, destination_lati
             422,
         )
 
-    distance_miles = Decimal(distance_meters) / METERS_PER_MILE
-    fee_ksh = int((distance_miles * RATE_PER_MILE_KSH).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    pricing = calculate_delivery_pricing(distance_meters)
     return {
         "distance_meters": distance_meters,
-        "distance_miles": str(distance_miles.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)),
-        "rate_per_mile_ksh": str(RATE_PER_MILE_KSH),
-        "delivery_fee_ksh": fee_ksh,
+        **pricing,
         "duration_seconds": duration_seconds,
         "route_polyline": polyline,
     }
