@@ -1,6 +1,7 @@
 import pytest
 import json
 from io import BytesIO
+from urllib.error import HTTPError
 from flask_jwt_extended import create_access_token
 
 from config import Config
@@ -58,12 +59,8 @@ def register_operator(client):
 
 def route_request():
     return {
-        "pickup_address": "Nairobi CBD, Kenya",
-        "pickup_latitude": -1.2864,
-        "pickup_longitude": 36.8172,
-        "destination_address": "Westlands, Nairobi, Kenya",
-        "destination_latitude": -1.2676,
-        "destination_longitude": 36.8108,
+        "pickup_place_id": "pickup-place-001",
+        "destination_place_id": "destination-place-001",
     }
 
 
@@ -85,23 +82,51 @@ def order_request(token, idempotency_key="a-real-idempotency-key-001"):
 def test_customer_order_uses_signed_server_quote_and_is_idempotent(client, monkeypatch):
     from app.routes import customer
 
-    monkeypatch.setattr(customer, "calculate_delivery_quote", lambda *args: {
-        "distance_meters": 4023,
-        "distance_miles": "2.5000",
-        "rate_per_mile_ksh": "100",
-        "delivery_fee_ksh": 250,
-        "duration_seconds": 900,
-        "route_polyline": "encoded-route",
-    })
+    places = {
+        "pickup-place-001": {
+            "place_id": "pickup-place-001",
+            "display_name": "Nairobi CBD",
+            "address": "Nairobi CBD, Kenya",
+            "latitude": -1.2864,
+            "longitude": 36.8172,
+        },
+        "destination-place-001": {
+            "place_id": "destination-place-001",
+            "display_name": "Westlands",
+            "address": "Westlands, Nairobi, Kenya",
+            "latitude": -1.2676,
+            "longitude": 36.8108,
+        },
+    }
+    monkeypatch.setattr(customer, "resolve_google_place", lambda place_id: places[place_id])
+    route_calls = []
+
+    def calculate_route(*args):
+        route_calls.append(args)
+        return {
+            "distance_meters": 4023,
+            "distance_miles": "2.5000",
+            "rate_per_mile_ksh": "100",
+            "delivery_fee_ksh": 250,
+            "duration_seconds": 900,
+            "route_polyline": "encoded-route",
+        }
+
+    monkeypatch.setattr(customer, "calculate_delivery_quote", calculate_route)
     access_token, user = register_customer(client)
     headers = {"Authorization": f"Bearer {access_token}"}
 
     quote_response = client.post("/api/v1/customer/route-quotes", json=route_request(), headers=headers)
     assert quote_response.status_code == 200
     quote = quote_response.get_json()["data"]
+    assert quote["pickup"]["address"] == "Nairobi CBD, Kenya"
+    assert quote["destination"]["display_name"] == "Westlands"
+    assert route_calls == [(-1.2864, 36.8172, -1.2676, 36.8108)]
 
     body = order_request(quote["quote_token"])
     body["delivery_fee_ksh"] = 1
+    body["pickup_latitude"] = 90
+    body["pickup_longitude"] = 180
     response = client.post("/api/v1/customer/orders", json=body, headers=headers)
     assert response.status_code == 201
     order = response.get_json()["data"]["order"]
@@ -111,6 +136,9 @@ def test_customer_order_uses_signed_server_quote_and_is_idempotent(client, monke
     assert order["distance_miles"] == 2.5
     assert order["delivery_fee_ksh"] == 250
     assert order["original_delivery_fee_ksh"] == 250
+    assert order["pickup_latitude"] == -1.2864
+    assert order["pickup_longitude"] == 36.8172
+    assert order["pickup_place_id"] == "pickup-place-001"
     assert order["fare_amount_cents"] == 25000
     assert response.get_json()["data"]["negotiation"]["current_offer"]["amount_ksh"] == 250
 
@@ -119,12 +147,11 @@ def test_customer_order_uses_signed_server_quote_and_is_idempotent(client, monke
     assert repeated.get_json()["data"]["order"]["id"] == order["id"]
 
 
-def test_quote_requires_distinct_valid_coordinates(client):
+def test_quote_requires_two_distinct_selected_places(client):
     access_token, _ = register_customer(client)
     headers = {"Authorization": f"Bearer {access_token}"}
     body = route_request()
-    body["destination_latitude"] = body["pickup_latitude"]
-    body["destination_longitude"] = body["pickup_longitude"]
+    body["destination_place_id"] = body["pickup_place_id"]
 
     response = client.post("/api/v1/customer/route-quotes", json=body, headers=headers)
     assert response.status_code == 400
@@ -184,6 +211,81 @@ def test_google_routes_compute_quote_uses_driving_meters_and_private_api_header(
     assert quote["duration_seconds"] == 900
 
 
+def test_google_places_details_resolves_verified_location_with_server_key(client, monkeypatch):
+    from flask import current_app
+    from app.services import delivery_service
+
+    class PlacesResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def read(self):
+            return json.dumps({
+                "id": "verified-place-id",
+                "displayName": {"text": "Nairobi"},
+                "formattedAddress": "Nairobi, Kenya",
+                "location": {"latitude": -1.2864, "longitude": 36.8172},
+            }).encode()
+
+    requests = []
+
+    def mock_urlopen(request, timeout):
+        requests.append(request)
+        return PlacesResponse()
+
+    monkeypatch.setattr(delivery_service, "urlopen", mock_urlopen)
+    with client.application.app_context():
+        current_app.config["GOOGLE_MAPS_SERVER_API_KEY"] = "server-secret"
+        place = delivery_service.resolve_google_place("requested-place-id")
+
+    assert len(requests) == 1
+    assert requests[0].full_url == "https://places.googleapis.com/v1/places/requested-place-id"
+    assert requests[0].get_header("X-goog-api-key") == "server-secret"
+    assert requests[0].get_header("X-goog-fieldmask") == "id,displayName,formattedAddress,location"
+    assert "server-secret" not in requests[0].full_url
+    assert place == {
+        "place_id": "verified-place-id",
+        "display_name": "Nairobi",
+        "address": "Nairobi, Kenya",
+        "latitude": -1.2864,
+        "longitude": 36.8172,
+    }
+
+
+def test_google_places_reports_billing_error_without_provider_details(client, monkeypatch):
+    from flask import current_app
+    from app.services import delivery_service
+
+    def mock_urlopen(request, timeout):
+        raise HTTPError(
+            request.full_url,
+            403,
+            "Forbidden",
+            None,
+            BytesIO(json.dumps({
+                "error": {
+                    "code": 403,
+                    "status": "PERMISSION_DENIED",
+                    "message": "Billing is disabled for this project.",
+                },
+            }).encode()),
+        )
+
+    monkeypatch.setattr(delivery_service, "urlopen", mock_urlopen)
+    with client.application.app_context():
+        current_app.config["GOOGLE_MAPS_SERVER_API_KEY"] = "server-secret"
+        with pytest.raises(delivery_service.DeliveryRouteError) as raised:
+            delivery_service.resolve_google_place("requested-place-id")
+
+    assert raised.value.code == "google_billing_disabled"
+    assert raised.value.status == 503
+    assert "server-secret" not in str(raised.value)
+    assert "Billing is disabled" not in str(raised.value)
+
+
 def test_driver_registration_cannot_create_customer_role_or_elevated_roles(client):
     response = client.post("/api/v1/auth/register", json={
         "email": "admin@example.com",
@@ -198,6 +300,23 @@ def test_parcel_requires_mutual_price_acceptance_before_driver_queue(client, mon
     from app.models.driver import Driver
     from app.routes import customer
 
+    places = {
+        "pickup-place-001": {
+            "place_id": "pickup-place-001",
+            "display_name": "Nairobi CBD",
+            "address": "Nairobi CBD, Kenya",
+            "latitude": -1.2864,
+            "longitude": 36.8172,
+        },
+        "destination-place-001": {
+            "place_id": "destination-place-001",
+            "display_name": "Westlands",
+            "address": "Westlands, Nairobi, Kenya",
+            "latitude": -1.2676,
+            "longitude": 36.8108,
+        },
+    }
+    monkeypatch.setattr(customer, "resolve_google_place", lambda place_id: places[place_id])
     monkeypatch.setattr(customer, "calculate_delivery_quote", lambda *args: {
         "distance_meters": 3219,
         "distance_miles": "2.0000",

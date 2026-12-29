@@ -26,8 +26,10 @@ class Trip(db.Model):
     destination = db.Column(db.String(255), nullable=False)
     pickup_latitude = db.Column(db.Numeric(10, 7), nullable=True)
     pickup_longitude = db.Column(db.Numeric(10, 7), nullable=True)
+    pickup_place_id = db.Column(db.String(512), nullable=True)
     destination_latitude = db.Column(db.Numeric(10, 7), nullable=True)
     destination_longitude = db.Column(db.Numeric(10, 7), nullable=True)
+    destination_place_id = db.Column(db.String(512), nullable=True)
     trip_status = db.Column(db.String(50), nullable=False, default="requested", index=True)
     fare_amount_cents = db.Column(db.BigInteger, nullable=False, default=0)
     route_distance_meters = db.Column(db.Integer, nullable=True)
@@ -85,8 +87,10 @@ class Trip(db.Model):
             "destination": self.destination,
             "pickup_latitude": float(self.pickup_latitude) if self.pickup_latitude is not None else None,
             "pickup_longitude": float(self.pickup_longitude) if self.pickup_longitude is not None else None,
+            "pickup_place_id": self.pickup_place_id,
             "destination_latitude": float(self.destination_latitude) if self.destination_latitude is not None else None,
             "destination_longitude": float(self.destination_longitude) if self.destination_longitude is not None else None,
+            "destination_place_id": self.destination_place_id,
             "trip_status": self.trip_status,
             "fare_amount_cents": self.fare_amount_cents,
             "route_distance_meters": self.route_distance_meters,

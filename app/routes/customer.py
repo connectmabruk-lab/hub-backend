@@ -13,7 +13,7 @@ from app.models.driver import Driver
 from app.models.parcel_negotiation_event import ParcelNegotiationEvent
 from app.models.trip import Trip
 from app.models.user import User
-from app.services.delivery_service import DeliveryRouteError, calculate_delivery_quote, valid_coordinates
+from app.services.delivery_service import DeliveryRouteError, calculate_delivery_quote, resolve_google_place
 from app.services.parcel_negotiation import (
     ParcelNegotiationError,
     negotiation_snapshot,
@@ -49,46 +49,49 @@ def _normalise_phone(value):
     return re.sub(r"[\s()-]", "", value) if isinstance(value, str) else ""
 
 
-def _validated_route_payload(data):
-    coordinates = (
-        data.get("pickup_latitude"),
-        data.get("pickup_longitude"),
-        data.get("destination_latitude"),
-        data.get("destination_longitude"),
-    )
-    if not valid_coordinates(coordinates[0], coordinates[1]) or not valid_coordinates(coordinates[2], coordinates[3]):
+def _validated_place_payload(data):
+    pickup_place_id = data.get("pickup_place_id")
+    destination_place_id = data.get("destination_place_id")
+    if not isinstance(pickup_place_id, str) or not isinstance(destination_place_id, str):
         return None
-    pickup_address = data.get("pickup_address")
-    destination_address = data.get("destination_address")
-    if not isinstance(pickup_address, str) or not isinstance(destination_address, str):
-        return None
-    pickup_address = pickup_address.strip()
-    destination_address = destination_address.strip()
-    if not pickup_address or len(pickup_address) > 255 or not destination_address or len(destination_address) > 255:
-        return None
-    pickup = (round(float(coordinates[0]), 7), round(float(coordinates[1]), 7))
-    destination = (round(float(coordinates[2]), 7), round(float(coordinates[3]), 7))
-    if pickup == destination:
+    pickup_place_id = pickup_place_id.strip()
+    destination_place_id = destination_place_id.strip()
+    if (
+        not pickup_place_id
+        or len(pickup_place_id) > 512
+        or not destination_place_id
+        or len(destination_place_id) > 512
+        or pickup_place_id == destination_place_id
+    ):
         return None
     return {
-        "pickup_address": pickup_address,
-        "destination_address": destination_address,
-        "pickup_latitude": pickup[0],
-        "pickup_longitude": pickup[1],
-        "destination_latitude": destination[0],
-        "destination_longitude": destination[1],
+        "pickup_place_id": pickup_place_id,
+        "destination_place_id": destination_place_id,
     }
 
 
-def _quote_for_customer(user, route_payload, serializer):
+def _quote_for_customer(user, place_payload, serializer):
+    pickup = resolve_google_place(place_payload["pickup_place_id"])
+    destination = resolve_google_place(place_payload["destination_place_id"])
     route = calculate_delivery_quote(
-        route_payload["pickup_latitude"],
-        route_payload["pickup_longitude"],
-        route_payload["destination_latitude"],
-        route_payload["destination_longitude"],
+        pickup["latitude"],
+        pickup["longitude"],
+        destination["latitude"],
+        destination["longitude"],
     )
-    signed_data = {"customer_id": user.id, **route_payload, **route}
-    return {**route, "quote_token": serializer.dumps(signed_data)}
+    signed_data = {
+        "customer_id": user.id,
+        **place_payload,
+        "pickup": pickup,
+        "destination": destination,
+        **route,
+    }
+    return {
+        **route,
+        "pickup": pickup,
+        "destination": destination,
+        "quote_token": serializer.dumps(signed_data),
+    }
 
 
 @customer_bp.post("/customer/route-quotes")
@@ -101,16 +104,16 @@ def route_quote():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return error_response("validation_error", "A valid JSON route is required.", 400)
-    route_payload = _validated_route_payload(data)
-    if not route_payload:
-        return error_response("validation_error", "Select two different, valid locations.", 400)
+    place_payload = _validated_place_payload(data)
+    if not place_payload:
+        return error_response("validation_error", "Choose two different locations from Google Places.", 400)
     serializer = _quote_serializer()
     if not serializer:
         return error_response("not_configured", "Secure route quoting is not configured.", 503)
     try:
-        quote = _quote_for_customer(user, route_payload, serializer)
+        quote = _quote_for_customer(user, place_payload, serializer)
     except DeliveryRouteError as error:
-        return error_response("route_unavailable", str(error), error.status)
+        return error_response(error.code, str(error), error.status)
     return success_response(quote)
 
 
@@ -146,12 +149,19 @@ def create_order():
     except BadSignature:
         return error_response("invalid_quote", "The route quote is invalid. Recalculate the route before placing the order.", 400)
 
-    route_payload = _validated_route_payload(data)
-    expected_route = {key: quote_data.get(key) for key in (
-        "pickup_address", "destination_address", "pickup_latitude", "pickup_longitude",
-        "destination_latitude", "destination_longitude",
-    )}
-    if quote_data.get("customer_id") != user.id or route_payload != expected_route:
+    place_payload = _validated_place_payload(data)
+    pickup = quote_data.get("pickup")
+    destination = quote_data.get("destination")
+    if (
+        not place_payload
+        or quote_data.get("customer_id") != user.id
+        or place_payload != {
+            "pickup_place_id": quote_data.get("pickup_place_id"),
+            "destination_place_id": quote_data.get("destination_place_id"),
+        }
+        or not isinstance(pickup, dict)
+        or not isinstance(destination, dict)
+    ):
         return error_response("invalid_quote", "The route quote does not match your selected locations.", 400)
 
     category = data.get("parcel_category")
@@ -206,12 +216,14 @@ def create_order():
         customer_id=user.id,
         order_reference=f"ZD-{datetime.now(timezone.utc):%y%m%d}-{uuid.uuid4().hex[:8].upper()}",
         order_type="parcel",
-        pickup_location=route_payload["pickup_address"],
-        destination=route_payload["destination_address"],
-        pickup_latitude=route_payload["pickup_latitude"],
-        pickup_longitude=route_payload["pickup_longitude"],
-        destination_latitude=route_payload["destination_latitude"],
-        destination_longitude=route_payload["destination_longitude"],
+        pickup_location=pickup["address"],
+        destination=destination["address"],
+        pickup_latitude=pickup["latitude"],
+        pickup_longitude=pickup["longitude"],
+        pickup_place_id=pickup["place_id"],
+        destination_latitude=destination["latitude"],
+        destination_longitude=destination["longitude"],
+        destination_place_id=destination["place_id"],
         trip_status="pending_negotiation",
         fare_amount_cents=int(quote_data["delivery_fee_ksh"]) * 100,
         route_distance_meters=int(quote_data["distance_meters"]),

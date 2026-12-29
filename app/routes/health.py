@@ -1,4 +1,4 @@
-from flask import Blueprint, jsonify
+from flask import Blueprint, current_app, jsonify
 from config import Config
 
 
@@ -12,4 +12,12 @@ def health():
 
 @health_bp.get("/api/v1/integrations/status")
 def integrations_status():
-    return jsonify(Config.integration_status())
+    status = Config.integration_status()
+    browser_key = current_app.config.get("GOOGLE_MAPS_BROWSER_API_KEY", "")
+    server_key = current_app.config.get("GOOGLE_MAPS_SERVER_API_KEY", "")
+    status["google_maps"] = {
+        "configured": bool(browser_key or server_key),
+        "has_browser_key": bool(browser_key),
+        "has_server_key": bool(server_key),
+    }
+    return jsonify(status)

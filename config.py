@@ -74,7 +74,11 @@ class Config:
     @classmethod
     def integration_status(cls):
         return {
-            "google_maps": {"configured": cls.GOOGLE_MAPS_ENABLED},
+            "google_maps": {
+                "configured": cls.GOOGLE_MAPS_ENABLED,
+                "has_browser_key": bool(cls.GOOGLE_MAPS_BROWSER_API_KEY),
+                "has_server_key": bool(cls.GOOGLE_MAPS_SERVER_API_KEY),
+            },
             "cloudinary": {"configured": cls.CLOUDINARY_ENABLED},
             "email": {"configured": cls.EMAIL_ENABLED},
             "push_notifications": {"configured": cls.FCM_ENABLED},
