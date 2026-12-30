@@ -13,8 +13,15 @@ class Driver(db.Model):
     user_id = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="CASCADE"), unique=True, nullable=False, index=True)
     full_name = db.Column(db.String(255), nullable=False)
     phone_number = db.Column(db.String(50), nullable=True)
+    age = db.Column(db.Integer, nullable=True)
     profile_image = db.Column(db.String(500), nullable=True)
-    verification_status = db.Column(db.String(50), nullable=False, default="pending")
+    passport_photo_path = db.Column(db.String(500), nullable=True)
+    licence_front_path = db.Column(db.String(500), nullable=True)
+    licence_back_path = db.Column(db.String(500), nullable=True)
+    vehicle_photo_path = db.Column(db.String(500), nullable=True)
+    vehicle_plate = db.Column(db.String(50), nullable=True)
+    vehicle_category = db.Column(db.String(100), nullable=True)
+    verification_status = db.Column(db.String(50), nullable=False, default="incomplete")
     availability_status = db.Column(db.String(50), nullable=False, default="offline")
     rating = db.Column(db.Numeric(3, 2), nullable=True, default=None)
     total_trips = db.Column(db.Integer, default=0, nullable=False)
@@ -33,7 +40,16 @@ class Driver(db.Model):
             "user_id": self.user_id,
             "full_name": self.full_name,
             "phone_number": self.phone_number,
+            "age": self.age,
             "profile_image": self.profile_image,
+            "vehicle_plate": self.vehicle_plate,
+            "vehicle_category": self.vehicle_category,
+            "documents_submitted": {
+                "passport_photo": bool(self.passport_photo_path),
+                "licence_front": bool(self.licence_front_path),
+                "licence_back": bool(self.licence_back_path),
+                "vehicle_photo": bool(self.vehicle_photo_path),
+            },
             "verification_status": self.verification_status,
             "availability_status": self.availability_status,
             "rating": float(self.rating) if self.rating is not None else None,

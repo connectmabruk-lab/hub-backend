@@ -7,7 +7,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-from flask import Blueprint, current_app, request
+from flask import Blueprint, current_app, request, send_file
 from flask_jwt_extended import get_jwt_identity, jwt_required
 from app.extensions import db
 from app.models.user import User
@@ -33,6 +33,12 @@ def _image_type(data):
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image/webp", "webp"
     return None
+
+
+def _private_document_directory(user_id):
+    return os.path.realpath(
+        os.path.join(current_app.instance_path, "private_documents", str(user_id))
+    )
 
 
 def _multipart_body(fields, filename, content_type, content):
@@ -136,3 +142,75 @@ def upload_parcel_photo():
     except RuntimeError as error:
         return error_response("upload_failed", str(error), 503)
     return success_response({"url": url}, "Parcel photo uploaded", 201)
+
+
+@uploads_bp.post("/uploads/driver-document")
+@jwt_required()
+def upload_driver_document():
+    user = _current_user()
+    if not user or user.role != "driver" or not user.driver:
+        return error_response("forbidden", "Driver access required", 403)
+    kind = (request.form.get("kind") or "").strip().lower()
+    fields = {
+        "passport_photo": "passport_photo_path",
+        "licence_front": "licence_front_path",
+        "licence_back": "licence_back_path",
+        "vehicle_photo": "vehicle_photo_path",
+    }
+    if kind not in fields:
+        return error_response("validation_error", "Invalid document type", 400)
+    file = request.files.get("file")
+    if not file or not file.filename:
+        return error_response("validation_error", "No file provided", 400)
+    max_bytes = current_app.config.get("UPLOAD_MAX_SIZE_MB", UPLOAD_MAX_SIZE_MB) * 1024 * 1024
+    content = file.read(max_bytes + 1)
+    if len(content) > max_bytes:
+        return error_response("file_too_large", "The document exceeds the upload size limit.", 413)
+    detected = _image_type(content)
+    if not detected or detected[0] not in {"image/jpeg", "image/png", "image/webp"}:
+        return error_response("validation_error", "Upload a JPEG, PNG, or WebP image.", 400)
+
+    content_type, extension = detected
+    directory = _private_document_directory(user.id)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    os.chmod(directory, 0o700)
+    path = os.path.join(directory, f"{kind}_{uuid.uuid4().hex}.{extension}")
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "wb") as document:
+        document.write(content)
+    setattr(user.driver, fields[kind], path)
+    db.session.commit()
+    return success_response({"kind": kind}, "Document uploaded securely", 201)
+
+
+@uploads_bp.get("/uploads/driver-document/<int:driver_id>/<string:document_kind>")
+@jwt_required()
+def get_driver_document(driver_id, document_kind):
+    user = _current_user()
+    if not user:
+        return error_response("not_found", "User not found", 404)
+    from app.models.driver import Driver
+
+    driver = db.session.get(Driver, driver_id)
+    if not driver:
+        return error_response("not_found", "Driver not found", 404)
+    if not user.is_admin() and (not user.driver or user.driver.id != driver.id):
+        return error_response("forbidden", "Document access denied", 403)
+    fields = {
+        "passport_photo": "passport_photo_path",
+        "licence_front": "licence_front_path",
+        "licence_back": "licence_back_path",
+        "vehicle_photo": "vehicle_photo_path",
+    }
+    field = fields.get(document_kind)
+    path = getattr(driver, field) if field else None
+    expected_directory = _private_document_directory(driver.user_id)
+    if (
+        not path
+        or os.path.commonpath((expected_directory, os.path.realpath(path))) != expected_directory
+        or not os.path.isfile(path)
+    ):
+        return error_response("not_found", "Document not found", 404)
+    response = send_file(path, conditional=True, max_age=0)
+    response.headers["Cache-Control"] = "private, no-store"
+    return response

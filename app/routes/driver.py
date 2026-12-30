@@ -1,5 +1,6 @@
-from flask import Blueprint, request, jsonify, g
+from flask import Blueprint, current_app, request, jsonify, g
 from flask_jwt_extended import jwt_required, get_jwt_identity
+import os
 from app.extensions import db
 from app.models.user import User
 from app.models.driver import Driver
@@ -141,3 +142,92 @@ def quests():
         item["my_status"] = driver_quests.get(q.id, {}).get("completion_status", "not_joined")
         result.append(item)
     return success_response(result)
+
+
+@driver_bp.post("/driver/registration")
+@jwt_required()
+@require_driver
+def submit_registration():
+    user = g.current_user
+    driver = user.driver
+    if user.role != "driver" or not driver:
+        return error_response("forbidden", "Driver access required", 403)
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return error_response("validation_error", "A valid JSON registration is required", 400)
+
+    full_name = data.get("full_name")
+    phone = data.get("phone_number")
+    vehicle_plate = data.get("vehicle_plate")
+    if not isinstance(full_name, str) or len(full_name.strip()) < 2 or len(full_name.strip()) > 255:
+        return error_response("validation_error", "A valid full legal name is required", 400)
+    if not isinstance(phone, str) or not phone.strip() or not validate_phone(phone.strip()):
+        return error_response("validation_error", "Invalid phone number", 400)
+    age_value = data.get("age")
+    if isinstance(age_value, bool):
+        return error_response("validation_error", "Age must be a valid number", 400)
+    try:
+        age = int(age_value)
+    except (TypeError, ValueError):
+        return error_response("validation_error", "Age must be a valid number", 400)
+    if isinstance(age_value, float) and not age_value.is_integer():
+        return error_response("validation_error", "Age must be a whole number", 400)
+    if age < 18:
+        return error_response("validation_error", "Applicant must be at least 18 years old", 400)
+    if not isinstance(vehicle_plate, str) or not vehicle_plate.strip() or len(vehicle_plate.strip()) > 50:
+        return error_response("validation_error", "Vehicle number plate is required", 400)
+    if data.get("consent") is not True:
+        return error_response("validation_error", "Consent and accuracy confirmation are required", 400)
+
+    document_fields = {
+        "passport_photo": "passport_photo_path",
+        "licence_front": "licence_front_path",
+        "vehicle_photo": "vehicle_photo_path",
+    }
+    document_root = os.path.realpath(
+        os.path.join(current_app.instance_path, "private_documents", str(user.id))
+    )
+    for field in document_fields.values():
+        path = getattr(driver, field)
+        if not path or os.path.commonpath((document_root, os.path.realpath(path))) != document_root or not os.path.isfile(path):
+            return error_response(
+                "validation_error",
+                "Upload a passport photo, licence front, and vehicle photo before submitting",
+                400,
+            )
+
+    driver.full_name = full_name.strip()
+    driver.phone_number = phone.strip()
+    driver.age = age
+    driver.vehicle_plate = vehicle_plate.strip().upper()
+    vehicle_category = data.get("vehicle_category")
+    if vehicle_category is not None and not isinstance(vehicle_category, str):
+        return error_response("validation_error", "Invalid vehicle category", 400)
+    driver.vehicle_category = vehicle_category.strip()[:100] or None if vehicle_category else None
+    driver.verification_status = "pending_verification"
+    driver.updated_at = datetime.now(timezone.utc)
+    db.session.commit()
+    log_audit(user, "driver_registration_submitted", "driver", driver.id, {
+        "vehicle_plate": driver.vehicle_plate,
+    })
+    return success_response(
+        {"driver": driver.to_dict()},
+        "Registration submitted for verification",
+        201,
+    )
+
+
+@driver_bp.get("/driver/verification")
+@jwt_required()
+@require_driver
+def verification_status():
+    user = g.current_user
+    if user.role != "driver" or not user.driver:
+        return error_response("forbidden", "Driver access required", 403)
+    driver = user.driver
+    return success_response({
+        "verification_status": driver.verification_status,
+        "submitted": driver.verification_status not in ("incomplete",),
+        "can_accept_orders": driver.verification_status == "approved",
+    })

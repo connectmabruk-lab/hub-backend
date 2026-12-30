@@ -30,6 +30,8 @@ Approved online drivers poll `GET /api/v1/trips/available`, claim confirmed requ
 flask --app run db upgrade
 ```
 
+Driver onboarding uploads JPEG, PNG, or WebP identity and vehicle images through `POST /api/v1/uploads/driver-document` using the `kind` form field (`passport_photo`, `licence_front`, `licence_back`, or `vehicle_photo`). Submit the details and consent to `POST /api/v1/driver/registration` after the required uploads; `GET /api/v1/driver/verification` reports review status. Driver documents are stored under `instance/private_documents` with owner/admin-only access through `GET /api/v1/uploads/driver-document/<driver_id>/<document_kind>`. Keep this directory on persistent private storage in deployed environments; do not serve it as static content.
+
 For a single-instance Render Free service without a pre-deploy command or shell, set the service's Start Command to `./start.sh`. It applies pending migrations before starting Gunicorn. Use a pre-deploy command or a one-off migration job instead when running multiple instances.
 
 Customer tracking polls the existing trip record every 15 seconds; driver phone numbers and live GPS positions are not exposed by the customer tracking API.

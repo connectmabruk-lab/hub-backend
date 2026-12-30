@@ -42,7 +42,9 @@ def overview():
     user = _current_user()
     total_drivers = Driver.query.count()
     approved = Driver.query.filter_by(verification_status="approved").count()
-    pending = Driver.query.filter_by(verification_status="pending").count()
+    pending = Driver.query.filter(
+        Driver.verification_status.in_(("pending", "pending_verification"))
+    ).count()
     suspended = Driver.query.filter_by(verification_status="suspended").count()
     active_drivers = Driver.query.filter_by(availability_status="online").count()
     total_trips = Trip.query.count()
