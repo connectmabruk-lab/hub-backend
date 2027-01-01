@@ -58,6 +58,7 @@ def create_app(config_object=Config):
     from app.routes.quests import quests_bp
     from app.routes.notifications import notifications_bp
     from app.routes.maps import maps_bp
+    from app.routes.parcels import parcels_bp
     from app.routes.uploads import uploads_bp
     from app.routes.settings import settings_bp
     from app.routes.admin import admin_bp
@@ -71,6 +72,7 @@ def create_app(config_object=Config):
     app.register_blueprint(quests_bp, url_prefix="/api/v1")
     app.register_blueprint(notifications_bp, url_prefix="/api/v1")
     app.register_blueprint(maps_bp, url_prefix="/api/v1")
+    app.register_blueprint(parcels_bp, url_prefix="/api/v1")
     app.register_blueprint(uploads_bp, url_prefix="/api/v1")
     app.register_blueprint(settings_bp, url_prefix="/api/v1")
     app.register_blueprint(admin_bp, url_prefix="/api/v1")

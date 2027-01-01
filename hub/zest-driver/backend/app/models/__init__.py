@@ -1,6 +1,6 @@
 from app.models.user import User
 from app.models.driver import Driver
-from app.models.trip import Trip
+from app.models.trip import DeliveryQuote, DeliveryStatusHistory, Trip
 from app.models.earnings import Earnings
 from app.models.quest import Quest
 from app.models.driver_quest import DriverQuest
@@ -14,6 +14,8 @@ __all__ = [
     "User",
     "Driver",
     "Trip",
+    "DeliveryQuote",
+    "DeliveryStatusHistory",
     "Earnings",
     "Quest",
     "DriverQuest",

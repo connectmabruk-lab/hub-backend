@@ -86,6 +86,7 @@ def dashboard():
 
 @driver_bp.patch("/driver/availability")
 @jwt_required()
+@require_driver
 def availability():
     user, driver = _current_driver()
     if not driver:
@@ -94,6 +95,8 @@ def availability():
     status = data.get("availability_status")
     if status not in ("online", "offline", "busy"):
         return error_response("validation_error", "Invalid availability status", 400)
+    if status == "online" and driver.verification_status != "approved":
+        return error_response("verification_required", "Driver verification is required to go online", 403)
     driver.availability_status = status
     driver.updated_at = datetime.now(timezone.utc)
     db.session.commit()

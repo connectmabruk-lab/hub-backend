@@ -6,7 +6,19 @@ def utcnow():
     return datetime.now(timezone.utc)
 
 
-TRIP_STATUSES = ("requested", "accepted", "arrived", "picked_up", "in_progress", "completed", "cancelled")
+TRIP_STATUSES = (
+    "requested",
+    "accepted",
+    "arrived",
+    "picked_up",
+    "in_progress",
+    "completed",
+    "cancelled",
+    "driver_assigned",
+    "pickup_in_progress",
+    "in_transit",
+    "delivered",
+)
 
 
 class Trip(db.Model):
@@ -15,6 +27,10 @@ class Trip(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     driver_id = db.Column(db.Integer, db.ForeignKey("drivers.id", ondelete="CASCADE"), nullable=True, index=True)
     sender_id = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    order_type = db.Column(db.String(20), nullable=False, default="ride", index=True)
+    order_reference = db.Column(db.String(40), nullable=True, unique=True, index=True)
+    idempotency_key = db.Column(db.String(100), nullable=True)
+    delivery_quote_id = db.Column(db.Integer, db.ForeignKey("delivery_quotes.id", ondelete="SET NULL"), nullable=True, unique=True)
     pickup_location = db.Column(db.String(255), nullable=False)
     destination = db.Column(db.String(255), nullable=False)
     pickup_latitude = db.Column(db.Numeric(10, 7), nullable=True)
@@ -23,21 +39,62 @@ class Trip(db.Model):
     destination_longitude = db.Column(db.Numeric(10, 7), nullable=True)
     trip_status = db.Column(db.String(50), nullable=False, default="requested", index=True)
     fare_amount_cents = db.Column(db.BigInteger, nullable=False, default=0)
+    route_distance_meters = db.Column(db.Integer, nullable=True)
+    distance_miles = db.Column(db.Numeric(10, 2), nullable=True)
+    billable_miles = db.Column(db.Integer, nullable=True)
+    rate_per_mile_ksh = db.Column(db.Numeric(12, 2), nullable=True)
+    delivery_fee_ksh = db.Column(db.Integer, nullable=True)
+    original_delivery_fee_ksh = db.Column(db.Integer, nullable=True)
+    proposed_price_ksh = db.Column(db.Integer, nullable=True)
+    minimum_delivery_fee_ksh = db.Column(db.Integer, nullable=True)
+    maximum_delivery_fee_ksh = db.Column(db.Integer, nullable=True)
+    agreed_delivery_fee_ksh = db.Column(db.Integer, nullable=True)
+    route_duration_seconds = db.Column(db.Integer, nullable=True)
+    route_polyline = db.Column(db.Text, nullable=True)
+    parcel_category = db.Column(db.String(50), nullable=True)
+    parcel_weight_kg = db.Column(db.Numeric(10, 2), nullable=True)
+    parcel_description = db.Column(db.Text, nullable=True)
+    is_fragile = db.Column(db.Boolean, nullable=False, default=False)
+    parcel_photo_url = db.Column(db.String(1000), nullable=True)
+    sender_name = db.Column(db.String(255), nullable=True)
+    sender_phone = db.Column(db.String(50), nullable=True)
+    recipient_name = db.Column(db.String(255), nullable=True)
+    recipient_phone = db.Column(db.String(50), nullable=True)
+    pickup_instructions = db.Column(db.Text, nullable=True)
+    delivery_instructions = db.Column(db.Text, nullable=True)
+    confirmed_at = db.Column(db.DateTime, nullable=True)
     started_at = db.Column(db.DateTime, nullable=True)
     completed_at = db.Column(db.DateTime, nullable=True)
     created_at = db.Column(db.DateTime, default=utcnow, nullable=False)
 
     driver = db.relationship("Driver", back_populates="trips")
+    delivery_quote = db.relationship("DeliveryQuote")
+    negotiations = db.relationship(
+        "Negotiation",
+        back_populates="trip",
+        order_by="(Negotiation.updated_at, Negotiation.id)",
+    )
+    status_history = db.relationship(
+        "DeliveryStatusHistory",
+        back_populates="trip",
+        order_by="DeliveryStatusHistory.created_at",
+        cascade="all, delete-orphan",
+    )
     earnings = db.relationship("Earnings", back_populates="trip", cascade="all, delete-orphan")
 
     __table_args__ = (
         db.Index("ix_trips_driver_status", "driver_id", "trip_status"),
+        db.UniqueConstraint("sender_id", "idempotency_key", name="uq_trip_sender_idempotency"),
     )
 
     def to_dict(self):
         return {
             "id": self.id,
             "driver_id": self.driver_id,
+            "customer_id": self.sender_id,
+            "order_type": self.order_type,
+            "order_reference": self.order_reference,
+            "vehicle_type": self.driver.vehicle_category if self.driver else None,
             "pickup_location": self.pickup_location,
             "destination": self.destination,
             "pickup_latitude": float(self.pickup_latitude) if self.pickup_latitude is not None else None,
@@ -46,7 +103,82 @@ class Trip(db.Model):
             "destination_longitude": float(self.destination_longitude) if self.destination_longitude is not None else None,
             "trip_status": self.trip_status,
             "fare_amount_cents": self.fare_amount_cents,
+            "route_distance_meters": self.route_distance_meters,
+            "distance_miles": float(self.distance_miles) if self.distance_miles is not None else None,
+            "billable_miles": self.billable_miles,
+            "rate_per_mile_ksh": float(self.rate_per_mile_ksh) if self.rate_per_mile_ksh is not None else None,
+            "delivery_fee_ksh": self.delivery_fee_ksh,
+            "original_delivery_fee_ksh": self.original_delivery_fee_ksh,
+            "proposed_price_ksh": self.proposed_price_ksh,
+            "minimum_delivery_fee_ksh": self.minimum_delivery_fee_ksh,
+            "maximum_delivery_fee_ksh": self.maximum_delivery_fee_ksh,
+            "agreed_delivery_fee_ksh": self.agreed_delivery_fee_ksh,
+            "negotiation_status": self._negotiation_status(),
+            "confirmed_at": self.confirmed_at.isoformat() if self.confirmed_at else None,
+            "route_duration_seconds": self.route_duration_seconds,
+            "route_polyline": self.route_polyline,
+            "parcel_category": self.parcel_category,
+            "parcel_weight_kg": float(self.parcel_weight_kg) if self.parcel_weight_kg is not None else None,
+            "parcel_description": self.parcel_description,
+            "is_fragile": self.is_fragile,
+            "parcel_photo_url": self.parcel_photo_url,
+            "sender_name": self.sender_name,
+            "sender_phone": self.sender_phone,
+            "recipient_name": self.recipient_name,
+            "recipient_phone": self.recipient_phone,
+            "pickup_instructions": self.pickup_instructions,
+            "delivery_instructions": self.delivery_instructions,
             "started_at": self.started_at.isoformat() if self.started_at else None,
             "completed_at": self.completed_at.isoformat() if self.completed_at else None,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+    def _negotiation_status(self):
+        return self.negotiations[-1].status if self.negotiations else None
+
+
+class DeliveryQuote(db.Model):
+    __tablename__ = "delivery_quotes"
+
+    id = db.Column(db.Integer, primary_key=True)
+    sender_id = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    token_hash = db.Column(db.String(64), nullable=False, unique=True)
+    pickup_place_id = db.Column(db.String(255), nullable=False)
+    destination_place_id = db.Column(db.String(255), nullable=False)
+    distance_meters = db.Column(db.Integer, nullable=False)
+    distance_miles = db.Column(db.Numeric(10, 2), nullable=False)
+    billable_miles = db.Column(db.Integer, nullable=False)
+    rate_per_mile_ksh = db.Column(db.Numeric(12, 2), nullable=False)
+    delivery_fee_ksh = db.Column(db.Integer, nullable=False)
+    minimum_delivery_fee_ksh = db.Column(db.Integer, nullable=False)
+    maximum_delivery_fee_ksh = db.Column(db.Integer, nullable=False)
+    duration_seconds = db.Column(db.Integer, nullable=False)
+    route_polyline = db.Column(db.Text, nullable=False)
+    pickup = db.Column(db.JSON, nullable=False)
+    destination = db.Column(db.JSON, nullable=False)
+    created_at = db.Column(db.DateTime, default=utcnow, nullable=False)
+    expires_at = db.Column(db.DateTime, nullable=False)
+    used_at = db.Column(db.DateTime, nullable=True)
+
+
+class DeliveryStatusHistory(db.Model):
+    __tablename__ = "delivery_status_history"
+
+    id = db.Column(db.Integer, primary_key=True)
+    trip_id = db.Column(db.Integer, db.ForeignKey("trips.id", ondelete="CASCADE"), nullable=False, index=True)
+    actor_user_id = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    previous_status = db.Column(db.String(50), nullable=True)
+    status = db.Column(db.String(50), nullable=False)
+    created_at = db.Column(db.DateTime, default=utcnow, nullable=False)
+
+    trip = db.relationship("Trip", back_populates="status_history")
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "trip_id": self.trip_id,
+            "actor_user_id": self.actor_user_id,
+            "previous_status": self.previous_status,
+            "status": self.status,
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }

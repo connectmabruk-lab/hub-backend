@@ -4,6 +4,7 @@ from app.extensions import db
 from app.models.user import User
 from app.models.driver import Driver
 from app.models.trip import Trip
+from app.models.negotiation import Negotiation
 from app.models.earnings import Earnings
 from app.models.quest import Quest
 from app.models.announcement import Announcement
@@ -12,8 +13,9 @@ from app.models.audit_log import AuditLog
 from app.security.decorators import require_admin, require_permission
 from app.utils.responses import success_response, error_response, paginate
 from app.services.audit_service import log_audit
+from app.services.negotiation_service import serialize_negotiation
 from datetime import datetime, timezone
-from sqlalchemy import func
+from sqlalchemy import func, or_
 
 admin_bp = Blueprint("admin", __name__)
 
@@ -72,6 +74,16 @@ def list_drivers():
     status = request.args.get("status")
     if status:
         query = query.filter(Driver.verification_status == status)
+    search = request.args.get("search", "").strip()
+    if search:
+        escaped_search = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped_search}%"
+        query = query.filter(or_(
+            Driver.full_name.ilike(pattern, escape="\\"),
+            Driver.phone_number.ilike(pattern, escape="\\"),
+            Driver.vehicle_plate.ilike(pattern, escape="\\"),
+            User.email.ilike(pattern, escape="\\"),
+        ))
     page = request.args.get("page", 1)
     per_page = request.args.get("per_page", 20)
     return success_response(paginate(query, page, per_page))
@@ -172,6 +184,60 @@ def admin_trips():
     page = request.args.get("page", 1)
     per_page = request.args.get("per_page", 20)
     return success_response(paginate(query, page, per_page))
+
+
+@admin_bp.get("/admin/parcels")
+@jwt_required()
+@require_admin
+def admin_parcels():
+    try:
+        page = max(1, int(request.args.get("page", 1)))
+        per_page = min(100, max(1, int(request.args.get("per_page", 20))))
+    except ValueError:
+        page, per_page = 1, 20
+    pagination = Trip.query.filter_by(order_type="parcel").order_by(Trip.created_at.desc()).paginate(
+        page=page,
+        per_page=per_page,
+        error_out=False,
+    )
+    items = []
+    for trip in pagination.items:
+        negotiations = (
+            Negotiation.query.filter_by(trip_id=trip.id)
+            .order_by(Negotiation.updated_at.desc(), Negotiation.id.desc())
+            .all()
+        )
+        negotiation = next(
+            (
+                item for item in negotiations
+                if item.driver_id and item.status in ("open", "agreed", "assigned")
+            ),
+            negotiations[0] if negotiations else None,
+        )
+        customer = None
+        sender = db.session.get(User, trip.sender_id) if trip.sender_id else None
+        if sender:
+            customer = sender.to_dict()
+            customer.update({
+                "full_name": trip.sender_name,
+                "phone_number": trip.sender_phone,
+            })
+        items.append({
+            "order": trip.to_dict(),
+            "negotiation": serialize_negotiation(negotiation) if negotiation else None,
+            "negotiations": [serialize_negotiation(item) for item in negotiations],
+            "customer": customer,
+            "driver": trip.driver.to_dict() if trip.driver else None,
+        })
+    return success_response({
+        "items": items,
+        "page": page,
+        "per_page": per_page,
+        "total": pagination.total,
+        "pages": pagination.pages,
+        "has_next": pagination.has_next,
+        "has_prev": pagination.has_prev,
+    })
 
 
 # ---------- Earnings ----------

@@ -67,6 +67,12 @@ Set `VITE_API_BASE_URL` to point at your backend (defaults to `/api`, proxied to
 
 Check `/api/v1/integrations/status` for configuration state (no secrets revealed).
 
+## Parcel delivery workflow
+
+Customer route quotes are calculated server-side from Google Maps driving routes. Quotes expire after 15 minutes and can be used once; proposed prices and all driver/customer counteroffers must stay within 10% of the calculated fare. If Google Maps or pricing configuration is unavailable, the API returns an error instead of estimating a route or price.
+
+Drivers can browse capacity-compatible parcel requests before approval, but contact details and handoff instructions stay hidden and offers/acceptance require an approved, online driver. A driver may accept the customer's price or counteroffer; neither assigns the delivery. The customer must explicitly confirm a driver before the API assigns the trip. Admin parcel monitoring is read-only and refreshes automatically.
+
 ## Docker
 
 ```bash

@@ -44,6 +44,12 @@ class Driver(db.Model):
             "profile_image": self.profile_image,
             "vehicle_plate": self.vehicle_plate,
             "vehicle_category": self.vehicle_category,
+            "documents_submitted": {
+                "passport_photo": bool(self.passport_photo_path),
+                "licence_front": bool(self.licence_front_path),
+                "licence_back": bool(self.licence_back_path),
+                "vehicle_photo": bool(self.vehicle_photo_path),
+            },
             "verification_status": self.verification_status,
             "availability_status": self.availability_status,
             "rating": float(self.rating) if self.rating is not None else None,
