@@ -8,6 +8,7 @@ def utcnow():
 
 TRIP_STATUSES = (
     "requested",
+    "available",
     "accepted",
     "arrived",
     "picked_up",
@@ -44,6 +45,7 @@ class Trip(db.Model):
     billable_miles = db.Column(db.Integer, nullable=True)
     rate_per_mile_ksh = db.Column(db.Numeric(12, 2), nullable=True)
     delivery_fee_ksh = db.Column(db.Integer, nullable=True)
+    required_vehicle_category = db.Column(db.String(50), nullable=True)
     original_delivery_fee_ksh = db.Column(db.Integer, nullable=True)
     proposed_price_ksh = db.Column(db.Integer, nullable=True)
     minimum_delivery_fee_ksh = db.Column(db.Integer, nullable=True)
@@ -63,6 +65,7 @@ class Trip(db.Model):
     pickup_instructions = db.Column(db.Text, nullable=True)
     delivery_instructions = db.Column(db.Text, nullable=True)
     confirmed_at = db.Column(db.DateTime, nullable=True)
+    quest_published_at = db.Column(db.DateTime, nullable=True)
     started_at = db.Column(db.DateTime, nullable=True)
     completed_at = db.Column(db.DateTime, nullable=True)
     created_at = db.Column(db.DateTime, default=utcnow, nullable=False)
@@ -108,6 +111,7 @@ class Trip(db.Model):
             "billable_miles": self.billable_miles,
             "rate_per_mile_ksh": float(self.rate_per_mile_ksh) if self.rate_per_mile_ksh is not None else None,
             "delivery_fee_ksh": self.delivery_fee_ksh,
+            "required_vehicle_category": self.required_vehicle_category,
             "original_delivery_fee_ksh": self.original_delivery_fee_ksh,
             "proposed_price_ksh": self.proposed_price_ksh,
             "minimum_delivery_fee_ksh": self.minimum_delivery_fee_ksh,
@@ -115,6 +119,7 @@ class Trip(db.Model):
             "agreed_delivery_fee_ksh": self.agreed_delivery_fee_ksh,
             "negotiation_status": self._negotiation_status(),
             "confirmed_at": self.confirmed_at.isoformat() if self.confirmed_at else None,
+            "quest_published_at": self.quest_published_at.isoformat() if self.quest_published_at else None,
             "route_duration_seconds": self.route_duration_seconds,
             "route_polyline": self.route_polyline,
             "parcel_category": self.parcel_category,

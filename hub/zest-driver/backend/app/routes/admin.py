@@ -1,3 +1,4 @@
+import json
 from flask import Blueprint, request, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from app.extensions import db
@@ -10,10 +11,14 @@ from app.models.quest import Quest
 from app.models.announcement import Announcement
 from app.models.app_settings import AppSettings
 from app.models.audit_log import AuditLog
+from app.models.notification import Notification
 from app.security.decorators import require_admin, require_permission
 from app.utils.responses import success_response, error_response, paginate
 from app.services.audit_service import log_audit
 from app.services.negotiation_service import serialize_negotiation
+from app.services.vehicle_capacity import normalize_vehicle_category
+from app.services.private_documents import has_required_driver_documents
+from app.utils.validators import validate_phone
 from datetime import datetime, timezone
 from sqlalchemy import func, or_
 
@@ -70,7 +75,7 @@ def overview():
 @jwt_required()
 @require_admin
 def list_drivers():
-    query = Driver.query.join(User).order_by(Driver.created_at.desc())
+    query = Driver.query.join(User, Driver.user_id == User.id).order_by(Driver.created_at.desc())
     status = request.args.get("status")
     if status:
         query = query.filter(Driver.verification_status == status)
@@ -109,18 +114,16 @@ def update_driver(driver_id):
     if not driver:
         return error_response("not_found", "Driver not found", 404)
     data = request.get_json(silent=True) or {}
+    if "verification_status" in data:
+        return error_response("validation_error", "Use the dedicated verification review action to change verification status", 400)
     for field in ("full_name", "phone_number", "profile_image", "availability_status"):
         if field in data:
+            if field == "availability_status" and data[field] == "online" and driver.verification_status != "approved":
+                return error_response("verification_required", "Only approved drivers can be set online", 403)
             setattr(driver, field, data[field])
-    if "verification_status" in data:
-        allowed = {"incomplete", "pending_verification", "approved", "rejected", "suspended"}
-        status = data["verification_status"]
-        if status not in allowed:
-            return error_response("validation_error", "Invalid verification status", 400)
-        driver.verification_status = status
     driver.updated_at = datetime.now(timezone.utc)
-    db.session.commit()
     log_audit(user, "driver_update", "driver", driver.id, data)
+    db.session.commit()
     return success_response({"driver": driver.to_dict()}, "Driver updated")
 
 
@@ -133,11 +136,44 @@ def approve_driver(driver_id):
     driver = db.session.get(Driver, driver_id)
     if not driver:
         return error_response("not_found", "Driver not found", 404)
+    if driver.verification_status not in ("pending", "pending_verification"):
+        return error_response("invalid_status", "Only submitted applications can be approved", 409)
+    if not driver.user or driver.user.account_status != "active":
+        return error_response("account_unavailable", "Only active driver accounts can be approved", 409)
+    if (
+        driver.age is None
+        or driver.age < 18
+        or not driver.full_name
+        or not validate_phone(driver.phone_number or "")
+        or not driver.vehicle_plate
+        or normalize_vehicle_category(driver.vehicle_category) is None
+        or not has_required_driver_documents(driver)
+    ):
+        return error_response("documents_incomplete", "Required identity and vehicle details must be complete before approval", 409)
+    now = datetime.now(timezone.utc)
     driver.verification_status = "approved"
-    driver.user.account_status = "active"
-    driver.updated_at = datetime.now(timezone.utc)
+    driver.verification_reviewed_at = now
+    driver.verification_reviewed_by = user.id
+    driver.verification_rejection_reason = None
+    driver.availability_status = "offline"
+    driver.updated_at = now
+    db.session.add(AuditLog(
+        admin_user_id=user.id,
+        action="driver_approve",
+        target_type="driver",
+        target_id=driver.id,
+        meta_data=json.dumps({"verification_status": "approved"}),
+    ))
+    from app.services.notification_service import create_notification
+    create_notification(
+        driver.user_id,
+        "driver.document_approved",
+        "Driver application approved",
+        "Your driver application has been approved. You can now go online.",
+        resource_type="driver",
+        resource_id=driver.id,
+    )
     db.session.commit()
-    log_audit(user, "driver_approve", "driver", driver.id, {})
     return success_response({"driver": driver.to_dict()}, "Driver approved")
 
 
@@ -150,10 +186,37 @@ def reject_driver(driver_id):
     driver = db.session.get(Driver, driver_id)
     if not driver:
         return error_response("not_found", "Driver not found", 404)
+    data = request.get_json(silent=True)
+    reason = data.get("reason") if isinstance(data, dict) else None
+    if not isinstance(reason, str) or not 5 <= len(reason.strip()) <= 2000:
+        return error_response("validation_error", "A rejection reason between 5 and 2,000 characters is required", 400)
+    if driver.verification_status not in ("pending", "pending_verification"):
+        return error_response("invalid_status", "Only submitted applications can be rejected", 409)
+    now = datetime.now(timezone.utc)
     driver.verification_status = "rejected"
-    driver.updated_at = datetime.now(timezone.utc)
+    driver.verification_reviewed_at = now
+    driver.verification_reviewed_by = user.id
+    driver.verification_rejection_reason = reason.strip()
+    driver.availability_status = "offline"
+    driver.updated_at = now
+    db.session.add(AuditLog(
+        admin_user_id=user.id,
+        action="driver_reject",
+        target_type="driver",
+        target_id=driver.id,
+        meta_data=json.dumps({"reason": reason.strip()}),
+    ))
+    from app.services.notification_service import create_notification
+    create_notification(
+        driver.user_id,
+        "driver.document_rejected",
+        "Driver application needs changes",
+        "Your driver application was not approved. Review the reason and update your documents.",
+        resource_type="driver",
+        resource_id=driver.id,
+        payload={"reason": reason.strip()},
+    )
     db.session.commit()
-    log_audit(user, "driver_reject", "driver", driver.id, {})
     return success_response({"driver": driver.to_dict()}, "Driver rejected")
 
 
@@ -170,8 +233,8 @@ def suspend_driver(driver_id):
     driver.user.account_status = "suspended"
     driver.availability_status = "offline"
     driver.updated_at = datetime.now(timezone.utc)
-    db.session.commit()
     log_audit(user, "driver_suspend", "driver", driver.id, {})
+    db.session.commit()
     return success_response({"driver": driver.to_dict()}, "Driver suspended")
 
 

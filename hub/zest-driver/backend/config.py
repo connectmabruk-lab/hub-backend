@@ -18,6 +18,7 @@ def _csv(name, default=""):
 
 
 class Config:
+    APP_ENV = os.environ.get("APP_ENV", os.environ.get("FLASK_ENV", "development")).lower()
     SECRET_KEY = os.environ.get("SECRET_KEY") or "dev-secret-change-me"
     JWT_SECRET_KEY = os.environ.get("JWT_SECRET_KEY") or "dev-jwt-secret-change-me"
     JWT_ACCESS_TOKEN_EXPIRES = timedelta(
@@ -61,6 +62,10 @@ class Config:
 
     APP_BASE_URL = os.environ.get("APP_BASE_URL", "http://localhost:5173")
     BACKEND_BASE_URL = os.environ.get("BACKEND_BASE_URL", "http://localhost:5000")
+    PRIVATE_DOCUMENTS_DIR = os.path.abspath(
+        os.environ.get("PRIVATE_DOCUMENTS_DIR", os.path.join("instance", "private_documents"))
+    )
+    PRIVATE_DOCUMENTS_DIR_EXPLICIT = bool(os.environ.get("PRIVATE_DOCUMENTS_DIR"))
 
     UPLOAD_MAX_SIZE_MB = int(os.environ.get("UPLOAD_MAX_SIZE_MB", 10))
     LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO")

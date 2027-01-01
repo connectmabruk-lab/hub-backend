@@ -1,9 +1,14 @@
+from io import BytesIO
+
 import pytest
 from flask_jwt_extended import create_access_token
+from werkzeug.security import generate_password_hash
 
 from app import create_app
 from app.extensions import db
+from app.models.audit_log import AuditLog
 from app.models.driver import Driver
+from app.models.notification import Notification
 from app.models.user import User
 from app.routes import maps as maps_routes
 from config import Config
@@ -15,8 +20,9 @@ class TestConfig(Config):
 
 
 @pytest.fixture
-def marketplace(monkeypatch):
+def marketplace(monkeypatch, tmp_path):
     app = create_app(TestConfig)
+    app.config["PRIVATE_DOCUMENTS_DIR"] = str(tmp_path / "private-documents")
     with app.app_context():
         db.create_all()
         customer = User(email="parcel-customer@example.test", password_hash="unused", role="customer")
@@ -43,6 +49,7 @@ def marketplace(monkeypatch):
         pending_driver = Driver(
             user_id=pending_user.id,
             full_name="Pending Driver",
+            vehicle_category="motorbike",
             verification_status="pending_verification",
         )
         db.session.add_all((approved_driver, second_approved_driver, pending_driver))
@@ -86,7 +93,14 @@ def _headers(token):
     return {"Authorization": f"Bearer {token}"}
 
 
-def _create_order(client, token, proposed_price=400, key="request-key-0001", weight_kg=1.25):
+def _create_order(
+    client,
+    token,
+    proposed_price=400,
+    key="request-key-0001",
+    weight_kg=1.25,
+    required_vehicle_category=None,
+):
     quote_response = client.post(
         "/api/v1/customer/route-quotes",
         json={"pickup_place_id": "pickup", "destination_place_id": "destination"},
@@ -96,13 +110,13 @@ def _create_order(client, token, proposed_price=400, key="request-key-0001", wei
     quote = quote_response.get_json()["data"]
     response = client.post(
         "/api/v1/customer/orders",
-        json=_order_data(quote, proposed_price, key, weight_kg),
+        json=_order_data(quote, proposed_price, key, weight_kg, required_vehicle_category),
         headers=_headers(token),
     )
     return response, quote
 
 
-def _order_data(quote, proposed_price, key, weight_kg=1.25):
+def _order_data(quote, proposed_price, key, weight_kg=1.25, required_vehicle_category=None):
     return {
         "pickup_place_id": "pickup",
         "destination_place_id": "destination",
@@ -110,6 +124,7 @@ def _order_data(quote, proposed_price, key, weight_kg=1.25):
         "idempotency_key": key,
         "parcel_category": "small_package",
         "parcel_weight_kg": weight_kg,
+        "required_vehicle_category": required_vehicle_category,
         "is_fragile": False,
         "sender_name": "Sender",
         "sender_phone": "0712345678",
@@ -190,7 +205,7 @@ def test_driver_browsing_is_private_and_offers_are_bounded(marketplace):
     assert outside_bounds.get_json()["error"] == "price_out_of_range"
 
 
-def test_customer_must_confirm_before_driver_assignment(marketplace):
+def test_agreed_delivery_is_published_then_claimed_by_first_eligible_driver(marketplace):
     client, tokens = marketplace
     order_response, _ = _create_order(client, tokens["customer"])
     order_id = order_response.get_json()["data"]["order"]["id"]
@@ -212,23 +227,46 @@ def test_customer_must_confirm_before_driver_assignment(marketplace):
     assert accepted_order["trip_status"] == "requested"
     assert accepted_order["driver_id"] is None
 
-    confirmed = client.post(
+    legacy_confirmation = client.post(
         f"/api/v1/customer/orders/{order_id}/confirm-driver",
         json={"negotiation_id": negotiation_id},
         headers=_headers(tokens["customer"]),
     )
-    assert confirmed.status_code == 200
-    assigned_order = confirmed.get_json()["data"]["order"]
+    assert legacy_confirmation.status_code == 409
+    assert legacy_confirmation.get_json()["error"] == "delivery_quest_required"
+
+    published = client.post(
+        f"/api/v1/customer/orders/{order_id}/publish",
+        json={"negotiation_id": negotiation_id},
+        headers=_headers(tokens["customer"]),
+    )
+    assert published.status_code == 200
+    published_order = published.get_json()["data"]["order"]
+    assert published_order["trip_status"] == "available"
+    assert published_order["driver_id"] is None
+
+    quests = client.get("/api/v1/driver/delivery-quests", headers=_headers(tokens["approved"]))
+    assert quests.status_code == 200
+    quest = quests.get_json()["data"]["items"][0]
+    assert quest["sender_phone"] is None
+    assert quest["recipient_phone"] is None
+    assert quest["delivery_instructions"] is None
+
+    claimed = client.post(
+        f"/api/v1/driver/delivery-quests/{order_id}/accept",
+        headers=_headers(tokens["approved"]),
+    )
+    assert claimed.status_code == 200
+    assigned_order = claimed.get_json()["data"]["trip"]
     assert assigned_order["trip_status"] == "driver_assigned"
-    assert assigned_order["driver_id"] is not None
+    assert assigned_order["driver_id"] == tokens["approved_driver_id"]
     assert assigned_order["confirmed_at"] is not None
 
-    duplicate_confirmation = client.post(
-        f"/api/v1/customer/orders/{order_id}/confirm-driver",
-        json={"negotiation_id": negotiation_id},
-        headers=_headers(tokens["customer"]),
+    competing_claim = client.post(
+        f"/api/v1/driver/delivery-quests/{order_id}/accept",
+        headers=_headers(tokens["second_approved"]),
     )
-    assert duplicate_confirmation.status_code == 409
+    assert competing_claim.status_code == 409
 
     forbidden_accept = client.post(
         f"/api/v1/trips/{order_id}/accept",
@@ -251,53 +289,96 @@ def test_customer_must_confirm_before_driver_assignment(marketplace):
         assert response.status_code == 200
 
 
-def test_competing_driver_offers_require_one_explicit_assignment(marketplace):
+def test_delivery_quest_matching_and_first_claim(marketplace):
     client, tokens = marketplace
     order_response, _ = _create_order(
         client,
         tokens["customer"],
-        key="two-drivers-request",
+        key="heavy-van-quest",
+        weight_kg=31,
     )
     order_id = order_response.get_json()["data"]["order"]["id"]
-    first_offer = client.post(
+    offer = client.post(
         f"/api/v1/driver/trips/{order_id}/negotiate",
         json={"amount_ksh": 410},
-        headers=_headers(tokens["approved"]),
-    )
-    second_offer = client.post(
-        f"/api/v1/driver/trips/{order_id}/negotiate",
-        json={"amount_ksh": 420},
         headers=_headers(tokens["second_approved"]),
     )
-    assert first_offer.status_code == 201
-    assert second_offer.status_code == 201
-
-    first_negotiation_id = first_offer.get_json()["data"]["negotiation_id"]
-    second_negotiation_id = second_offer.get_json()["data"]["negotiation_id"]
+    assert offer.status_code == 201
+    negotiation_id = offer.get_json()["data"]["negotiation_id"]
     accepted = client.post(
         f"/api/v1/customer/orders/{order_id}/negotiations",
-        json={"action": "accept", "negotiation_id": second_negotiation_id},
+        json={"action": "accept", "negotiation_id": negotiation_id},
         headers=_headers(tokens["customer"]),
     )
     assert accepted.status_code == 200
-
-    confirmation = client.post(
-        f"/api/v1/customer/orders/{order_id}/confirm-driver",
-        json={"negotiation_id": second_negotiation_id},
+    published = client.post(
+        f"/api/v1/customer/orders/{order_id}/publish",
+        json={"negotiation_id": negotiation_id},
         headers=_headers(tokens["customer"]),
     )
-    assert confirmation.status_code == 200
-    assert confirmation.get_json()["data"]["order"]["driver_id"] == tokens["second_approved_driver_id"]
+    assert published.status_code == 200
 
-    competing_confirmation = client.post(
-        f"/api/v1/customer/orders/{order_id}/confirm-driver",
-        json={"negotiation_id": first_negotiation_id},
+    motorbike_quests = client.get(
+        "/api/v1/driver/delivery-quests",
+        headers=_headers(tokens["approved"]),
+    )
+    van_quests = client.get(
+        "/api/v1/driver/delivery-quests",
+        headers=_headers(tokens["second_approved"]),
+    )
+    assert motorbike_quests.status_code == 200
+    assert all(item["id"] != order_id for item in motorbike_quests.get_json()["data"]["items"])
+    assert any(item["id"] == order_id for item in van_quests.get_json()["data"]["items"])
+
+    claim = client.post(
+        f"/api/v1/driver/delivery-quests/{order_id}/accept",
+        headers=_headers(tokens["second_approved"]),
+    )
+    competing_claim = client.post(
+        f"/api/v1/driver/delivery-quests/{order_id}/accept",
+        headers=_headers(tokens["approved"]),
+    )
+    assert claim.status_code == 200
+    assert claim.get_json()["data"]["trip"]["driver_id"] == tokens["second_approved_driver_id"]
+    assert competing_claim.status_code == 409
+
+
+def test_delivery_quest_requires_the_exact_requested_vehicle(marketplace):
+    client, tokens = marketplace
+    order_response, _ = _create_order(
+        client,
+        tokens["customer"],
+        key="motorbike-only-quest",
+        weight_kg=10,
+        required_vehicle_category="motorbike",
+    )
+    order_id = order_response.get_json()["data"]["order"]["id"]
+    accepted = client.post(
+        f"/api/v1/driver/trips/{order_id}/accept-offer",
+        headers=_headers(tokens["approved"]),
+    )
+    assert accepted.status_code == 201
+    negotiation_id = accepted.get_json()["data"]["negotiation_id"]
+    published = client.post(
+        f"/api/v1/customer/orders/{order_id}/publish",
+        json={"negotiation_id": negotiation_id},
         headers=_headers(tokens["customer"]),
     )
-    assert competing_confirmation.status_code == 409
+    assert published.status_code == 200
+
+    motorbike_quests = client.get(
+        "/api/v1/driver/delivery-quests",
+        headers=_headers(tokens["approved"]),
+    )
+    van_quests = client.get(
+        "/api/v1/driver/delivery-quests",
+        headers=_headers(tokens["second_approved"]),
+    )
+    assert any(item["id"] == order_id for item in motorbike_quests.get_json()["data"]["items"])
+    assert all(item["id"] != order_id for item in van_quests.get_json()["data"]["items"])
 
 
-def test_driver_accepting_the_customer_price_still_requires_customer_confirmation(marketplace):
+def test_driver_accepting_customer_price_still_requires_customer_publication(marketplace):
     client, tokens = marketplace
     order_response, _ = _create_order(client, tokens["customer"])
     order_id = order_response.get_json()["data"]["order"]["id"]
@@ -316,12 +397,181 @@ def test_driver_accepting_the_customer_price_still_requires_customer_confirmatio
     assert before_confirmation["driver_id"] is None
     assert before_confirmation["trip_status"] == "requested"
 
-    confirmed = client.post(
-        f"/api/v1/customer/orders/{order_id}/confirm-driver",
+    published = client.post(
+        f"/api/v1/customer/orders/{order_id}/publish",
         json={"negotiation_id": data["negotiation_id"]},
         headers=_headers(tokens["customer"]),
     )
-    assert confirmed.status_code == 200
+    assert published.status_code == 200
+    assert published.get_json()["data"]["order"]["trip_status"] == "available"
+
+    accepted_quest = client.post(
+        f"/api/v1/driver/delivery-quests/{order_id}/accept",
+        headers=_headers(tokens["approved"]),
+    )
+    assert accepted_quest.status_code == 200
+    assert accepted_quest.get_json()["data"]["trip"]["trip_status"] == "driver_assigned"
+
+
+def test_notifications_are_persistent_and_read_is_owner_scoped(marketplace):
+    client, tokens = marketplace
+    order_response, _ = _create_order(client, tokens["customer"], key="notification-request")
+    assert order_response.status_code == 201
+
+    listed = client.get("/api/v1/notifications", headers=_headers(tokens["customer"]))
+    assert listed.status_code == 200
+    payload = listed.get_json()["data"]
+    notification = next(
+        item for item in payload["items"]
+        if item["event_type"] == "parcel.request_submitted"
+    )
+    assert payload["unread_count"] >= 1
+
+    forbidden = client.post(
+        f"/api/v1/notifications/{notification['id']}/read",
+        headers=_headers(tokens["approved"]),
+    )
+    assert forbidden.status_code == 404
+    marked = client.post(
+        f"/api/v1/notifications/{notification['id']}/read",
+        headers=_headers(tokens["customer"]),
+    )
+    assert marked.status_code == 200
+    assert marked.get_json()["data"]["notification"]["read_at"] is not None
+
+
+def test_admin_login_audits_and_document_review_uses_private_uploads(marketplace, tmp_path):
+    client, _ = marketplace
+    with client.application.app_context():
+        admin = User.query.filter_by(email="admin@example.test").one()
+        admin.password_hash = generate_password_hash("StrongTestPassword1!")
+        db.session.commit()
+
+    denied_login = client.post(
+        "/api/v1/auth/admin/login",
+        json={"email": "admin@example.test", "password": "incorrect"},
+    )
+    assert denied_login.status_code == 401
+    login = client.post(
+        "/api/v1/auth/admin/login",
+        json={"email": "admin@example.test", "password": "StrongTestPassword1!"},
+    )
+    assert login.status_code == 200
+    admin_token = login.get_json()["data"]["access_token"]
+    assert client.get("/api/v1/admin/overview", headers=_headers(admin_token)).status_code == 200
+
+    registered = client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": "new-driver@example.test",
+            "password": "DriverPassword1!",
+            "full_name": "New Driver",
+            "role": "driver",
+        },
+    )
+    assert registered.status_code == 201
+    driver_token = registered.get_json()["data"]["access_token"]
+    driver_id = registered.get_json()["data"]["driver"]["id"]
+    document_kinds = ("passport_photo", "licence_front", "vehicle_photo")
+    registration = {
+        "full_name": "New Driver",
+        "phone_number": "0712345678",
+        "age": 25,
+        "vehicle_plate": "KAA123A",
+        "vehicle_category": "motorbike",
+        "consent": True,
+        "passport_photo_path": str(tmp_path / "forged-passport.png"),
+        "licence_front_path": str(tmp_path / "forged-licence.png"),
+        "vehicle_photo_path": str(tmp_path / "forged-vehicle.png"),
+    }
+
+    missing_uploads = client.post(
+        "/api/v1/driver/registration",
+        json=registration,
+        headers=_headers(driver_token),
+    )
+    assert missing_uploads.status_code == 400
+
+    def upload_documents():
+        for kind in document_kinds:
+            response = client.post(
+                "/api/v1/uploads/driver-document",
+                data={"kind": kind, "file": (BytesIO(b"test-image-bytes"), f"{kind}.png")},
+                content_type="multipart/form-data",
+                headers=_headers(driver_token),
+            )
+            assert response.status_code == 201
+            assert "path" not in str(response.get_json()["data"]).lower()
+
+    upload_documents()
+    submitted = client.post(
+        "/api/v1/driver/registration",
+        json=registration,
+        headers=_headers(driver_token),
+    )
+    assert submitted.status_code == 201
+    assert submitted.get_json()["data"]["driver"]["verification_status"] == "pending_verification"
+
+    with client.application.app_context():
+        driver = db.session.get(Driver, driver_id)
+        original_path = driver.passport_photo_path
+        driver.passport_photo_path = str(tmp_path / "outside-document.png")
+        outside_file = tmp_path / "outside-document.png"
+        outside_file.write_bytes(b"not a private driver document")
+        db.session.commit()
+
+    rejected_path = client.get(
+        f"/api/v1/uploads/driver-document/{driver_id}/passport_photo",
+        headers=_headers(admin_token),
+    )
+    assert rejected_path.status_code == 404
+    invalid_approval = client.post(
+        f"/api/v1/admin/drivers/{driver_id}/approve",
+        headers=_headers(admin_token),
+    )
+    assert invalid_approval.status_code == 409
+
+    with client.application.app_context():
+        driver = db.session.get(Driver, driver_id)
+        driver.passport_photo_path = original_path
+        db.session.commit()
+
+    rejected = client.post(
+        f"/api/v1/admin/drivers/{driver_id}/reject",
+        json={"reason": "Please upload a clearer licence image."},
+        headers=_headers(admin_token),
+    )
+    assert rejected.status_code == 200
+    assert rejected.get_json()["data"]["driver"]["verification_rejection_reason"] == (
+        "Please upload a clearer licence image."
+    )
+    upload_documents()
+    resubmitted = client.post(
+        "/api/v1/driver/registration",
+        json=registration,
+        headers=_headers(driver_token),
+    )
+    assert resubmitted.status_code == 201
+
+    approved = client.post(
+        f"/api/v1/admin/drivers/{driver_id}/approve",
+        headers=_headers(admin_token),
+    )
+    assert approved.status_code == 200
+    assert approved.get_json()["data"]["driver"]["verification_status"] == "approved"
+
+    with client.application.app_context():
+        actions = {entry.action for entry in AuditLog.query.all()}
+        assert "admin_login_failed" in actions
+        assert "admin_login_succeeded" in actions
+        assert Notification.query.filter_by(
+            user_id=registered.get_json()["data"]["user"]["id"],
+            event_type="driver.document_rejected",
+        ).count() == 1
+        assert Notification.query.filter_by(
+            user_id=registered.get_json()["data"]["user"]["id"],
+            event_type="driver.document_approved",
+        ).count() == 1
 
 
 def test_vehicle_weight_capacity_is_checked_before_offer_and_assignment(marketplace):

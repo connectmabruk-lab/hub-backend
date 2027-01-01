@@ -1,16 +1,23 @@
+from datetime import datetime, timedelta, timezone
 from flask import Blueprint, request, g
 from flask_jwt_extended import jwt_required, get_jwt_identity
+from sqlalchemy import or_, update
 from sqlalchemy.exc import IntegrityError
 from app.extensions import db
+from app.models.driver import Driver
 from app.models.user import User
 from app.models.trip import Trip
 from app.utils.responses import success_response, error_response, paginate
 from app.security.decorators import require_driver, require_approved_driver
 from app.models.negotiation import Negotiation, NegotiationOffer
-from app.models.notification import Notification
 from app.services.delivery_pricing import amount_within_delivery_bounds
 from app.services.negotiation_service import create_offer, record_trip_status, serialize_negotiation
-from app.services.vehicle_capacity import can_carry_parcel, maximum_vehicle_weight_kg
+from app.services.notification_service import create_notification
+from app.services.vehicle_capacity import (
+    can_carry_parcel,
+    maximum_vehicle_weight_kg,
+    normalize_vehicle_category,
+)
 
 trips_bp = Blueprint("trips", __name__)
 
@@ -103,11 +110,13 @@ def history():
 @require_driver
 def driver_opportunities():
     user = g.current_user
+    category = normalize_vehicle_category(user.driver.vehicle_category)
     query = Trip.query.filter(
         Trip.trip_status == "requested",
         Trip.driver_id.is_(None),
         Trip.order_type == "parcel",
         Trip.parcel_weight_kg <= maximum_vehicle_weight_kg(user.driver.vehicle_category),
+        or_(Trip.required_vehicle_category.is_(None), Trip.required_vehicle_category == category),
     ).order_by(Trip.created_at.desc())
     try:
         page = max(1, int(request.args.get("page", 1)))
@@ -131,11 +140,13 @@ def driver_opportunities():
 @require_driver
 def available_trips():
     user = g.current_user
+    category = normalize_vehicle_category(user.driver.vehicle_category)
     query = Trip.query.filter(
         Trip.trip_status == "requested",
         Trip.driver_id.is_(None),
         Trip.order_type == "parcel",
         Trip.parcel_weight_kg <= maximum_vehicle_weight_kg(user.driver.vehicle_category),
+        or_(Trip.required_vehicle_category.is_(None), Trip.required_vehicle_category == category),
     ).order_by(Trip.created_at.desc())
     try:
         page = max(1, int(request.args.get("page", 1)))
@@ -152,6 +163,115 @@ def available_trips():
         "has_next": pagination.has_next,
         "has_prev": pagination.has_prev,
     })
+
+
+@trips_bp.get("/driver/delivery-quests")
+@jwt_required()
+@require_approved_driver
+def delivery_quests():
+    user = g.current_user
+    driver = user.driver
+    category = normalize_vehicle_category(driver.vehicle_category)
+    if category is None:
+        return error_response("vehicle_required", "A verified vehicle category is required to browse delivery quests", 403)
+
+    query = Trip.query.filter(
+        Trip.trip_status == "available",
+        Trip.driver_id.is_(None),
+        Trip.order_type == "parcel",
+        Trip.parcel_weight_kg <= maximum_vehicle_weight_kg(category),
+        or_(Trip.required_vehicle_category.is_(None), Trip.required_vehicle_category == category),
+    ).order_by(Trip.quest_published_at.desc(), Trip.created_at.desc())
+    try:
+        page = max(1, int(request.args.get("page", 1)))
+        per_page = min(100, max(1, int(request.args.get("per_page", 20))))
+    except ValueError:
+        page, per_page = 1, 20
+    pagination = query.paginate(page=page, per_page=per_page, error_out=False)
+    has_active_trip = _has_active_trip(driver.id)
+    return success_response({
+        "items": [
+            {
+                **_safe_driver_trip(trip, driver.id),
+                "can_accept": driver.availability_status == "online" and not has_active_trip,
+            }
+            for trip in pagination.items
+            if can_carry_parcel(driver, trip)
+        ],
+        "page": page,
+        "per_page": per_page,
+        "total": pagination.total,
+        "pages": pagination.pages,
+        "has_next": pagination.has_next,
+        "has_prev": pagination.has_prev,
+    })
+
+
+@trips_bp.post("/driver/delivery-quests/<int:trip_id>/accept")
+@jwt_required()
+@require_approved_driver
+def accept_delivery_quest(trip_id):
+    user = g.current_user
+    driver = Driver.query.filter_by(id=user.driver.id).with_for_update().first()
+    if not driver or driver.availability_status != "online":
+        return error_response("driver_offline", "Go online before accepting a delivery quest", 409)
+    if _has_active_trip(driver.id):
+        return error_response("active_delivery", "Complete your current delivery before accepting another", 409)
+
+    trip = Trip.query.filter_by(
+        id=trip_id,
+        order_type="parcel",
+    ).with_for_update().first()
+    if not trip or trip.trip_status != "available" or trip.driver_id is not None:
+        return error_response("not_available", "This delivery quest has already been claimed", 409)
+    if trip.agreed_delivery_fee_ksh is None or not can_carry_parcel(driver, trip):
+        return error_response("vehicle_capacity", "Your approved vehicle does not match this parcel", 409)
+
+    now = datetime.now(timezone.utc)
+    claimed = db.session.execute(
+        update(Trip)
+        .where(
+            Trip.id == trip.id,
+            Trip.order_type == "parcel",
+            Trip.trip_status == "available",
+            Trip.driver_id.is_(None),
+        )
+        .values(
+            driver_id=driver.id,
+            trip_status="driver_assigned",
+            confirmed_at=now,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if claimed.rowcount != 1:
+        db.session.rollback()
+        return error_response("not_available", "This delivery quest has already been claimed", 409)
+
+    trip.driver_id = driver.id
+    trip.confirmed_at = now
+    record_trip_status(trip, "driver_assigned", user.id)
+    driver.availability_status = "busy"
+    if trip.sender_id:
+        create_notification(
+            trip.sender_id,
+            "quest.driver_assigned",
+            "A driver accepted your delivery",
+            f"A verified driver accepted delivery {trip.order_reference}.",
+            resource_type="parcel",
+            resource_id=trip.id,
+            payload={"order_reference": trip.order_reference},
+        )
+    create_notification(
+        driver.user_id,
+        "quest.accepted",
+        "Delivery quest accepted",
+        f"You accepted delivery {trip.order_reference}.",
+        resource_type="parcel",
+        resource_id=trip.id,
+        payload={"order_reference": trip.order_reference},
+    )
+    db.session.commit()
+    return success_response({"trip": trip.to_dict()}, "Delivery quest accepted")
 
 
 @trips_bp.post("/trips")
@@ -226,6 +346,7 @@ def start_negotiation(trip_id):
         driver_id=user.driver.id,
         sender_id=trip.sender_id,
         status="open",
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
     )
     db.session.add(negotiation)
     try:
@@ -255,12 +376,15 @@ def start_negotiation(trip_id):
         message=_message(data.get("message")),
     )
     if trip.sender_id:
-        db.session.add(Notification(
-            user_id=trip.sender_id,
-            title="New delivery offer",
-            message="A driver submitted an offer for your parcel.",
-            notification_type="new_offer",
-        ))
+        create_notification(
+            trip.sender_id,
+            "negotiation.offer_received",
+            "New delivery offer",
+            "A driver submitted an offer for your parcel.",
+            resource_type="parcel",
+            resource_id=trip.id,
+            payload={"order_reference": trip.order_reference},
+        )
     db.session.commit()
     return success_response({"negotiation_id": negotiation.id, "offer_id": offer.id}, "Offer submitted", 201)
 
@@ -282,6 +406,9 @@ def accept_customer_offer(trip_id):
     base = Negotiation.query.filter_by(trip_id=trip.id, driver_id=None).first()
     if not base or not base.offers:
         return error_response("not_available", "There is no customer offer to accept", 409)
+    if _negotiation_expired(base):
+        db.session.commit()
+        return error_response("offer_expired", "The customer offer has expired", 409)
     customer_offer = base.offers[-1]
     if customer_offer.status != "pending" or customer_offer.recipient_role != "driver":
         return error_response("not_available", "The customer offer is no longer available", 409)
@@ -292,6 +419,7 @@ def accept_customer_offer(trip_id):
         sender_id=trip.sender_id,
         status="agreed",
         current_offer_cents=customer_offer.amount_cents,
+        expires_at=base.expires_at,
     )
     db.session.add(negotiation)
     try:
@@ -315,7 +443,7 @@ def accept_customer_offer(trip_id):
     trip.agreed_delivery_fee_ksh = customer_offer.amount_cents // 100
     trip.fare_amount_cents = customer_offer.amount_cents
     if trip.sender_id:
-        _notify(trip.sender_id, "Driver accepted your price", "Confirm this driver to assign your delivery.")
+        _notify(trip.sender_id, "Driver accepted your price", "Confirm the agreed price and publish the delivery quest.", "negotiation.price_agreed", trip)
     db.session.commit()
     return success_response({
         "negotiation_id": negotiation.id,
@@ -347,6 +475,9 @@ def respond_driver_negotiation(negotiation_id):
         or not negotiation.offers
     ):
         return error_response("not_available", "This negotiation is no longer open", 409)
+    if _negotiation_expired(negotiation):
+        db.session.commit()
+        return error_response("offer_expired", "This offer has expired", 409)
     offer = negotiation.offers[-1]
     if offer.status != "pending" or offer.recipient_role != "driver":
         return error_response("not_available", "The current offer is not awaiting your response", 409)
@@ -381,7 +512,7 @@ def respond_driver_negotiation(negotiation_id):
         new_offer = None
 
     if trip.sender_id:
-        _notify(trip.sender_id, "Driver responded", "A driver responded to your parcel offer.")
+        _notify(trip.sender_id, "Driver responded", "A driver responded to your parcel offer.", "negotiation.response", trip)
     db.session.commit()
     return success_response({
         "negotiation": serialize_negotiation(negotiation),
@@ -451,6 +582,9 @@ def respond_customer_negotiation(negotiation_id):
     trip = db.session.query(Trip).filter(Trip.id == negotiation.trip_id).with_for_update().first()
     if not trip or trip.trip_status != "requested" or trip.driver_id is not None or negotiation.status != "open":
         return error_response("not_available", "This delivery is no longer available", 409)
+    if _negotiation_expired(negotiation):
+        db.session.commit()
+        return error_response("offer_expired", "This offer has expired", 409)
     offer = negotiation.offers[-1] if negotiation.offers else None
     if not offer or offer.status != "pending" or offer.recipient_role != "customer" or offer.offered_by != "driver":
         return error_response("not_available", "The current offer is not awaiting your response", 409)
@@ -477,7 +611,7 @@ def respond_customer_negotiation(negotiation_id):
         offer.responded_by_role = "sender"
         negotiation.status = "rejected"
         if negotiation.driver:
-            _notify(negotiation.driver.user_id, "Offer declined", "The customer declined your delivery offer.")
+            _notify(negotiation.driver.user_id, "Offer declined", "The customer declined your delivery offer.", "negotiation.offer_declined", trip)
     else:
         offer.status = "accepted"
         offer.responded_by_role = "sender"
@@ -488,7 +622,9 @@ def respond_customer_negotiation(negotiation_id):
             _notify(
                 negotiation.driver.user_id,
                 "Offer accepted",
-                "The customer accepted your offer. They must confirm the driver before assignment.",
+                "The customer accepted your price. Publish the request as a delivery quest when ready.",
+                "negotiation.price_agreed",
+                trip,
             )
     db.session.commit()
     return success_response({
@@ -515,6 +651,38 @@ def _safe_driver_trip(trip, driver_id):
     return result
 
 
+def _has_active_trip(driver_id):
+    return Trip.query.filter(
+        Trip.driver_id == driver_id,
+        Trip.trip_status.in_(
+            (
+                "accepted",
+                "arrived",
+                "driver_assigned",
+                "pickup_in_progress",
+                "picked_up",
+                "in_transit",
+                "in_progress",
+                "delivered",
+            )
+        ),
+    ).first() is not None
+
+
+def _negotiation_expired(negotiation):
+    if not negotiation.expires_at:
+        return False
+    expires_at = negotiation.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if expires_at > datetime.now(timezone.utc):
+        return False
+    negotiation.status = "expired"
+    if negotiation.offers and negotiation.offers[-1].status == "pending":
+        negotiation.offers[-1].status = "expired"
+    return True
+
+
 def _message(value):
     if value is None:
         return None
@@ -523,10 +691,13 @@ def _message(value):
     return value.strip()[:1000] or None
 
 
-def _notify(user_id, title, message):
-    db.session.add(Notification(
-        user_id=user_id,
-        title=title,
-        message=message,
-        notification_type="trip",
-    ))
+def _notify(user_id, title, message, event_type="negotiation.update", trip=None):
+    create_notification(
+        user_id,
+        event_type,
+        title,
+        message,
+        resource_type="parcel",
+        resource_id=trip.id if trip else None,
+        payload={"order_reference": trip.order_reference} if trip else None,
+    )

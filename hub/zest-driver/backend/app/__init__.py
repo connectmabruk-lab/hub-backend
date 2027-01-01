@@ -1,5 +1,6 @@
 from flask import Flask
 import logging
+import os
 
 from config import Config
 from app.extensions import db, migrate, jwt, cors, bcrypt, limiter, compress
@@ -8,6 +9,7 @@ from app.extensions import db, migrate, jwt, cors, bcrypt, limiter, compress
 def create_app(config_object=Config):
     app = Flask(__name__, instance_relative_config=True)
     app.config.from_object(config_object)
+    _validate_production_config(app)
 
     # Logging
     logging.basicConfig(
@@ -82,3 +84,36 @@ def create_app(config_object=Config):
         return {"name": "Driver's Hub API", "version": "1.0.0", "status": "ok"}
 
     return app
+
+
+def _validate_production_config(app):
+    if app.config.get("APP_ENV") != "production" or app.config.get("TESTING"):
+        return
+
+    missing = []
+    if app.config["SECRET_KEY"] == "dev-secret-change-me" or len(app.config["SECRET_KEY"]) < 32:
+        missing.append("SECRET_KEY")
+    if app.config["JWT_SECRET_KEY"] == "dev-jwt-secret-change-me" or len(app.config["JWT_SECRET_KEY"]) < 32:
+        missing.append("JWT_SECRET_KEY")
+    if app.config.get("SQLALCHEMY_DATABASE_URI", "").startswith("sqlite:"):
+        missing.append("DATABASE_URL (use a production database)")
+    if not app.config.get("GOOGLE_MAPS_API_KEY"):
+        missing.append("GOOGLE_MAPS_API_KEY")
+    origins = app.config.get("ALLOWED_ORIGINS", [])
+    if not origins or any(not origin.startswith("https://") for origin in origins):
+        missing.append("ALLOWED_ORIGINS (HTTPS origins only)")
+    if any(
+        not app.config.get(name, "").startswith("https://")
+        for name in ("FRONTEND_URL", "APP_BASE_URL", "BACKEND_BASE_URL")
+    ):
+        missing.append("FRONTEND_URL, APP_BASE_URL, and BACKEND_BASE_URL (HTTPS URLs)")
+    private_documents_dir = app.config.get("PRIVATE_DOCUMENTS_DIR", "")
+    if (
+        not app.config.get("PRIVATE_DOCUMENTS_DIR_EXPLICIT")
+        or not os.path.isabs(private_documents_dir)
+    ):
+        missing.append("PRIVATE_DOCUMENTS_DIR (persistent private storage)")
+    if missing:
+        raise RuntimeError(
+            "Production configuration is incomplete: " + ", ".join(missing)
+        )

@@ -14,6 +14,8 @@ from app.services.audit_service import log_audit
 from app.utils.validators import validate_phone
 from datetime import datetime, timezone
 from sqlalchemy import or_
+from app.services.vehicle_capacity import normalize_vehicle_category
+from app.services.private_documents import has_required_driver_documents
 
 driver_bp = Blueprint("driver", __name__)
 
@@ -155,12 +157,18 @@ def quests():
 def submit_registration():
     user = g.current_user
     driver = user.driver
-    data = request.get_json(silent=True) or {}
-    full_name = (data.get("full_name") or "").strip()
-    phone = (data.get("phone_number") or "").strip()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return error_response("validation_error", "Registration details are required", 400)
+    if not isinstance(data.get("full_name"), str) or not isinstance(data.get("phone_number"), str):
+        return error_response("validation_error", "Enter a valid name and phone number", 400)
+    if not isinstance(data.get("vehicle_plate"), str):
+        return error_response("validation_error", "Vehicle number plate is required", 400)
+    full_name = data["full_name"].strip()
+    phone = data["phone_number"].strip()
     age = data.get("age")
-    vehicle_plate = (data.get("vehicle_plate") or "").strip().upper()
-    if len(full_name) < 2:
+    vehicle_plate = data["vehicle_plate"].strip().upper()
+    if len(full_name) < 2 or len(full_name) > 255:
         return error_response("validation_error", "Full legal name is required", 400)
     if not validate_phone(phone):
         return error_response("validation_error", "Invalid Kenyan mobile number", 400)
@@ -170,26 +178,31 @@ def submit_registration():
         return error_response("validation_error", "Age must be a valid number", 400)
     if age < 18:
         return error_response("validation_error", "Applicant must be at least 18 years old", 400)
-    if not vehicle_plate:
+    if not vehicle_plate or len(vehicle_plate) > 50:
         return error_response("validation_error", "Vehicle number plate is required", 400)
-    if not data.get("consent"):
-        return error_response("validation_error", "Consent and accuracy confirmation are required", 400)
-    required_documents = ("passport_photo_path", "licence_front_path", "vehicle_photo_path")
-    if any(not data.get(field) for field in required_documents):
+    vehicle_category = normalize_vehicle_category(data.get("vehicle_category"))
+    if vehicle_category is None:
+        return error_response("validation_error", "Choose bicycle, motorbike, van, or truck", 400)
+    if driver.verification_status in ("pending", "pending_verification", "approved", "suspended"):
+        return error_response("already_submitted", "This application cannot be resubmitted in its current state", 409)
+    if not has_required_driver_documents(driver):
         return error_response("validation_error", "Passport photo, licence front, and vehicle photo are required", 400)
+    if data.get("consent") is not True:
+        return error_response("validation_error", "Consent and accuracy confirmation are required", 400)
     driver.full_name = full_name
     driver.phone_number = phone or None
     driver.age = age
     driver.vehicle_plate = vehicle_plate
-    driver.vehicle_category = (data.get("vehicle_category") or "").strip() or None
-    for field in required_documents:
-        setattr(driver, field, data[field])
-    if data.get("licence_back_path"):
-        driver.licence_back_path = data["licence_back_path"]
+    driver.vehicle_category = vehicle_category
     driver.verification_status = "pending_verification"
+    driver.verification_submitted_at = datetime.now(timezone.utc)
+    driver.verification_reviewed_at = None
+    driver.verification_reviewed_by = None
+    driver.verification_rejection_reason = None
+    driver.availability_status = "offline"
     driver.updated_at = datetime.now(timezone.utc)
-    db.session.commit()
     log_audit(user, "driver_registration_submitted", "driver", driver.id, {"vehicle_plate": vehicle_plate})
+    db.session.commit()
     return success_response({"driver": driver.to_dict()}, "Registration submitted for verification", 201)
 
 
@@ -202,4 +215,6 @@ def verification_status():
         "verification_status": user.driver.verification_status,
         "submitted": user.driver.verification_status not in ("incomplete",),
         "can_accept_orders": user.driver.verification_status == "approved",
+        "rejection_reason": user.driver.verification_rejection_reason,
+        "reviewed_at": user.driver.verification_reviewed_at.isoformat() if user.driver.verification_reviewed_at else None,
     })

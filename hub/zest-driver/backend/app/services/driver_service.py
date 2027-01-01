@@ -3,7 +3,7 @@ from app.models.driver import Driver
 
 
 def get_or_create_driver_for_user(user):
-    driver = User.query.join(Driver).filter(User.id == user.id).first()
+    driver = User.query.join(Driver, Driver.user_id == User.id).filter(User.id == user.id).first()
     if isinstance(driver, Driver):
         return driver
     driver = Driver.query.filter_by(user_id=user.id).first()

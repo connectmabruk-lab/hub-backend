@@ -1,11 +1,14 @@
-from flask import Blueprint, request, jsonify
+from datetime import datetime, timezone
+from flask import Blueprint, current_app, request, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from flask import send_file
 from werkzeug.utils import secure_filename
 from uuid import uuid4
 from app.extensions import db
 from app.models.user import User
+from app.security.permissions import has_permission
 from app.integrations.cloudinary import is_configured as cloudinary_is_configured
+from app.services.private_documents import private_driver_document_path
 from app.utils.responses import success_response, error_response
 import os
 
@@ -66,19 +69,32 @@ def upload_driver_document():
     if mime not in {"image/jpeg", "image/png", "image/webp"}:
         return error_response("validation_error", "Only JPEG, PNG, and WebP images are allowed", 400)
     extension = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}[mime]
-    directory = os.path.join(os.getcwd(), "instance", "private_documents", str(user.id))
+    directory = os.path.join(current_app.config["PRIVATE_DOCUMENTS_DIR"], str(user.id))
     os.makedirs(directory, exist_ok=True)
+    os.chmod(directory, 0o700)
     filename = f"{kind}_{uuid4().hex}.{extension}"
     path = os.path.join(directory, secure_filename(filename))
     file.save(path)
+    os.chmod(path, 0o600)
+    now = datetime.now(timezone.utc)
     setattr(user.driver, {
         "passport_photo": "passport_photo_path",
         "licence_front": "licence_front_path",
         "licence_back": "licence_back_path",
         "vehicle_photo": "vehicle_photo_path",
     }[kind], path)
+    setattr(user.driver, f"{kind}_uploaded_at", now)
+    user.driver.verification_status = "incomplete"
+    user.driver.verification_submitted_at = None
+    user.driver.verification_reviewed_at = None
+    user.driver.verification_reviewed_by = None
+    user.driver.verification_rejection_reason = None
+    user.driver.availability_status = "offline"
     db.session.commit()
-    return success_response({"path": path, "kind": kind}, "Document uploaded securely", 201)
+    return success_response({
+        "kind": kind,
+        "uploaded_at": now.isoformat(),
+    }, "Document uploaded securely", 201)
 
 
 @uploads_bp.get("/uploads/driver-document/<int:driver_id>/<string:document_kind>")
@@ -87,10 +103,14 @@ def get_driver_document(driver_id, document_kind):
     user = _current_user()
     if not user:
         return error_response("not_found", "User not found", 404)
+    if user.account_status != "active":
+        return error_response("forbidden", "Active account access required", 403)
     from app.models.driver import Driver
     driver = db.session.get(Driver, driver_id)
     if not driver:
         return error_response("not_found", "Driver not found", 404)
+    if user.is_admin() and not has_permission(user.role, "drivers:read"):
+        return error_response("forbidden", "Driver document access is not permitted", 403)
     if not user.is_admin() and (not user.driver or user.driver.id != driver.id):
         return error_response("forbidden", "Document access denied", 403)
     fields = {
@@ -101,6 +121,10 @@ def get_driver_document(driver_id, document_kind):
     }
     field = fields.get(document_kind)
     path = getattr(driver, field) if field else None
-    if not path or not os.path.isfile(path):
+    canonical_path = private_driver_document_path(path, driver.user_id)
+    if not canonical_path:
         return error_response("not_found", "Document not found", 404)
-    return send_file(path, conditional=True, max_age=0)
+    response = send_file(canonical_path, conditional=True, max_age=0)
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response

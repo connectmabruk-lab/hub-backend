@@ -1,3 +1,4 @@
+import json
 from flask import Blueprint, request, jsonify, g
 from flask_jwt_extended import (
     create_access_token, create_refresh_token, jwt_required, get_jwt_identity
@@ -6,6 +7,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from app.extensions import db, limiter
 from app.models.user import User
 from app.models.driver import Driver
+from app.models.audit_log import AuditLog
 from app.utils.responses import success_response, error_response
 from app.utils.validators import validate_email, validate_password, validate_phone
 from app.security.decorators import require_driver
@@ -89,6 +91,44 @@ def login():
         "access_token": access_token,
         "refresh_token": refresh_token,
     }, "Login successful")
+
+
+@auth_bp.post("/auth/admin/login")
+@limiter.limit("5/minute")
+def admin_login():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return error_response("validation_error", "Email and password are required", 400)
+    email = data.get("email")
+    password = data.get("password")
+    if not isinstance(email, str) or not isinstance(password, str) or not email.strip() or not password:
+        return error_response("validation_error", "Email and password are required", 400)
+
+    normalized_email = email.strip().lower()
+    user = User.query.filter_by(email=normalized_email).first()
+    authenticated = bool(
+        user
+        and user.is_admin()
+        and user.account_status == "active"
+        and check_password_hash(user.password_hash, password)
+    )
+    db.session.add(AuditLog(
+        admin_user_id=user.id if authenticated else None,
+        action="admin_login_succeeded" if authenticated else "admin_login_failed",
+        target_type="admin_session",
+        target_id=user.id if user else None,
+        meta_data=json.dumps({"email": normalized_email, "outcome": "success" if authenticated else "denied"}),
+    ))
+    db.session.commit()
+    if not authenticated:
+        return error_response("invalid_credentials", "Invalid administrator email or password", 401)
+
+    return success_response({
+        "user": user.to_dict(),
+        "driver": None,
+        "access_token": create_access_token(identity=str(user.id)),
+        "refresh_token": create_refresh_token(identity=str(user.id)),
+    }, "Administrator login successful")
 
 
 @auth_bp.post("/auth/logout")
