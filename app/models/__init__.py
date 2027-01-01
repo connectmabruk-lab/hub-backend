@@ -1,6 +1,6 @@
 from app.models.user import User
 from app.models.driver import Driver
-from app.models.trip import Trip
+from app.models.trip import DeliveryQuote, DeliveryStatusHistory, Trip
 from app.models.earnings import Earnings
 from app.models.quest import Quest
 from app.models.driver_quest import DriverQuest
@@ -9,11 +9,14 @@ from app.models.app_settings import AppSettings
 from app.models.audit_log import AuditLog
 from app.models.announcement import Announcement
 from app.models.parcel_negotiation_event import ParcelNegotiationEvent
+from app.models.negotiation import Negotiation, NegotiationOffer
 
 __all__ = [
     "User",
     "Driver",
     "Trip",
+    "DeliveryQuote",
+    "DeliveryStatusHistory",
     "Earnings",
     "Quest",
     "DriverQuest",
@@ -22,4 +25,6 @@ __all__ = [
     "AuditLog",
     "Announcement",
     "ParcelNegotiationEvent",
+    "Negotiation",
+    "NegotiationOffer",
 ]

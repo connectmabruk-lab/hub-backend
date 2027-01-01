@@ -433,6 +433,113 @@ def test_parcel_requires_mutual_price_acceptance_before_driver_queue(client, mon
     assert len(tracked.get_json()["data"]["negotiation"]["history"]) == 3
 
 
+def test_marketplace_order_can_be_offered_published_and_claimed_once(client, monkeypatch):
+    from app.models.driver import Driver
+    from app.routes import customer
+
+    places = {
+        "pickup-place-001": {
+            "place_id": "pickup-place-001",
+            "display_name": "Nairobi CBD",
+            "address": "Nairobi CBD, Kenya",
+            "latitude": -1.2864,
+            "longitude": 36.8172,
+        },
+        "destination-place-001": {
+            "place_id": "destination-place-001",
+            "display_name": "Westlands",
+            "address": "Westlands, Nairobi, Kenya",
+            "latitude": -1.2676,
+            "longitude": 36.8108,
+        },
+    }
+    monkeypatch.setattr(customer, "resolve_google_place", lambda place_id: places[place_id])
+    monkeypatch.setattr(customer, "calculate_delivery_quote", lambda *args: {
+        "distance_meters": 3218,
+        "distance_miles": "1.9996",
+        "billable_miles": 2,
+        "rate_per_mile_ksh": "100",
+        "delivery_fee_ksh": 200,
+        "duration_seconds": 720,
+        "route_polyline": "encoded-route",
+    })
+
+    customer_token, _ = register_customer(client)
+    customer_headers = {"Authorization": f"Bearer {customer_token}"}
+    quote = client.post(
+        "/api/v1/customer/route-quotes",
+        json=route_request(),
+        headers=customer_headers,
+    ).get_json()["data"]
+    body = order_request(quote["quote_token"])
+    body["negotiation_workflow"] = "marketplace"
+    body["required_vehicle_category"] = "van"
+    created = client.post("/api/v1/customer/orders", json=body, headers=customer_headers)
+    assert created.status_code == 201
+    order = created.get_json()["data"]["order"]
+    assert order["trip_status"] == "requested"
+    assert order["negotiations"][0]["status"] == "awaiting_driver"
+
+    driver_tokens = []
+    for number in (1, 2):
+        registered = client.post("/api/v1/auth/register", json={
+            "email": f"marketplace-driver-{number}@example.com",
+            "password": "securepass",
+            "full_name": f"Driver {number}",
+            "role": "driver",
+        }).get_json()["data"]
+        driver_tokens.append(registered["access_token"])
+        with client.application.app_context():
+            driver = Driver.query.filter_by(full_name=f"Driver {number}").one()
+            driver.verification_status = "approved"
+            driver.availability_status = "online"
+            driver.vehicle_category = "van"
+            db.session.commit()
+    first_headers = {"Authorization": f"Bearer {driver_tokens[0]}"}
+    second_headers = {"Authorization": f"Bearer {driver_tokens[1]}"}
+
+    opportunities = client.get("/api/v1/trips/available", headers=first_headers)
+    available_item = opportunities.get_json()["data"]["items"][0]
+    assert available_item["id"] == order["id"]
+    assert available_item["sender_phone"] is None
+    offer = client.post(
+        f"/api/v1/driver/trips/{order['id']}/negotiate",
+        json={"amount_ksh": 200},
+        headers=first_headers,
+    )
+    assert offer.status_code == 201
+    negotiation_id = offer.get_json()["data"]["negotiation_id"]
+
+    accepted_price = client.post(
+        f"/api/v1/customer/orders/{order['id']}/negotiations",
+        json={"action": "accept", "negotiation_id": negotiation_id},
+        headers=customer_headers,
+    )
+    assert accepted_price.status_code == 200
+    published = client.post(
+        f"/api/v1/customer/orders/{order['id']}/publish",
+        json={"negotiation_id": negotiation_id},
+        headers=customer_headers,
+    )
+    assert published.status_code == 200
+    assert published.get_json()["data"]["order"]["trip_status"] == "available"
+
+    quest = client.get("/api/v1/driver/delivery-quests", headers=second_headers)
+    assert [item["id"] for item in quest.get_json()["data"]["items"]] == [order["id"]]
+    claimed = client.post(
+        f"/api/v1/driver/delivery-quests/{order['id']}/accept",
+        headers=second_headers,
+    )
+    assert claimed.status_code == 200
+    assigned = claimed.get_json()["data"]["trip"]
+    assert assigned["trip_status"] == "driver_assigned"
+    assert assigned["confirmed_at"]
+    assert client.post(
+        f"/api/v1/driver/delivery-quests/{order['id']}/accept",
+        headers=first_headers,
+    ).status_code == 409
+
+
 def test_customer_parcel_photo_upload_rejects_non_images_and_stores_valid_image(client, monkeypatch):
     from app.routes import uploads
 

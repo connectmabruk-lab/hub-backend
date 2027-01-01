@@ -206,7 +206,12 @@ def submit_registration():
         return error_response("validation_error", "Invalid vehicle category", 400)
     driver.vehicle_category = vehicle_category.strip()[:100] or None if vehicle_category else None
     driver.verification_status = "pending_verification"
-    driver.updated_at = datetime.now(timezone.utc)
+    now = datetime.now(timezone.utc)
+    driver.verification_submitted_at = now
+    driver.verification_reviewed_at = None
+    driver.verification_reviewed_by = None
+    driver.verification_rejection_reason = None
+    driver.updated_at = now
     db.session.commit()
     log_audit(user, "driver_registration_submitted", "driver", driver.id, {
         "vehicle_plate": driver.vehicle_plate,
@@ -230,4 +235,7 @@ def verification_status():
         "verification_status": driver.verification_status,
         "submitted": driver.verification_status not in ("incomplete",),
         "can_accept_orders": driver.verification_status == "approved",
+        "verification_submitted_at": driver.verification_submitted_at.isoformat() if driver.verification_submitted_at else None,
+        "verification_reviewed_at": driver.verification_reviewed_at.isoformat() if driver.verification_reviewed_at else None,
+        "verification_rejection_reason": driver.verification_rejection_reason,
     })

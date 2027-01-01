@@ -19,6 +19,14 @@ class Driver(db.Model):
     licence_front_path = db.Column(db.String(500), nullable=True)
     licence_back_path = db.Column(db.String(500), nullable=True)
     vehicle_photo_path = db.Column(db.String(500), nullable=True)
+    verification_submitted_at = db.Column(db.DateTime, nullable=True)
+    verification_reviewed_at = db.Column(db.DateTime, nullable=True)
+    verification_reviewed_by = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    verification_rejection_reason = db.Column(db.Text, nullable=True)
+    passport_photo_uploaded_at = db.Column(db.DateTime, nullable=True)
+    licence_front_uploaded_at = db.Column(db.DateTime, nullable=True)
+    licence_back_uploaded_at = db.Column(db.DateTime, nullable=True)
+    vehicle_photo_uploaded_at = db.Column(db.DateTime, nullable=True)
     vehicle_plate = db.Column(db.String(50), nullable=True)
     vehicle_category = db.Column(db.String(100), nullable=True)
     verification_status = db.Column(db.String(50), nullable=False, default="incomplete")
@@ -29,7 +37,8 @@ class Driver(db.Model):
     created_at = db.Column(db.DateTime, default=utcnow, nullable=False)
     updated_at = db.Column(db.DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 
-    user = db.relationship("User", back_populates="driver")
+    user = db.relationship("User", back_populates="driver", foreign_keys=[user_id])
+    verification_reviewer = db.relationship("User", foreign_keys=[verification_reviewed_by])
     trips = db.relationship("Trip", back_populates="driver", cascade="all, delete-orphan")
     earnings = db.relationship("Earnings", back_populates="driver", cascade="all, delete-orphan")
     driver_quests = db.relationship("DriverQuest", back_populates="driver", cascade="all, delete-orphan")
@@ -51,6 +60,10 @@ class Driver(db.Model):
                 "vehicle_photo": bool(self.vehicle_photo_path),
             },
             "verification_status": self.verification_status,
+            "verification_submitted_at": self.verification_submitted_at.isoformat() if self.verification_submitted_at else None,
+            "verification_reviewed_at": self.verification_reviewed_at.isoformat() if self.verification_reviewed_at else None,
+            "verification_reviewed_by": self.verification_reviewed_by,
+            "verification_rejection_reason": self.verification_rejection_reason,
             "availability_status": self.availability_status,
             "rating": float(self.rating) if self.rating is not None else None,
             "total_trips": self.total_trips,

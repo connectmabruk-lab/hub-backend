@@ -107,6 +107,15 @@ def update_driver(driver_id):
             setattr(driver, field, data[field])
     if "verification_status" in data:
         driver.verification_status = data["verification_status"]
+        if data["verification_status"] in ("approved", "rejected"):
+            driver.verification_reviewed_at = datetime.now(timezone.utc)
+            driver.verification_reviewed_by = user.id
+            if data["verification_status"] == "approved":
+                driver.verification_rejection_reason = None
+        else:
+            driver.verification_reviewed_at = None
+            driver.verification_reviewed_by = None
+            driver.verification_rejection_reason = None
     driver.updated_at = datetime.now(timezone.utc)
     db.session.commit()
     log_audit(user, "driver_update", "driver", driver.id, data)
@@ -123,6 +132,9 @@ def approve_driver(driver_id):
     if not driver:
         return error_response("not_found", "Driver not found", 404)
     driver.verification_status = "approved"
+    driver.verification_reviewed_at = datetime.now(timezone.utc)
+    driver.verification_reviewed_by = user.id
+    driver.verification_rejection_reason = None
     driver.user.account_status = "active"
     driver.updated_at = datetime.now(timezone.utc)
     db.session.commit()
@@ -139,7 +151,14 @@ def reject_driver(driver_id):
     driver = db.session.get(Driver, driver_id)
     if not driver:
         return error_response("not_found", "Driver not found", 404)
+    data = request.get_json(silent=True) or {}
+    reason = data.get("reason")
+    if reason is not None and (not isinstance(reason, str) or len(reason.strip()) > 1000):
+        return error_response("validation_error", "The rejection reason must be under 1,000 characters.", 400)
     driver.verification_status = "rejected"
+    driver.verification_reviewed_at = datetime.now(timezone.utc)
+    driver.verification_reviewed_by = user.id
+    driver.verification_rejection_reason = reason.strip() or None if isinstance(reason, str) else None
     driver.updated_at = datetime.now(timezone.utc)
     db.session.commit()
     log_audit(user, "driver_reject", "driver", driver.id, {})

@@ -37,10 +37,16 @@ class Trip(db.Model):
     billable_miles = db.Column(db.Integer, nullable=True)
     rate_per_mile_ksh = db.Column(db.Numeric(8, 2), nullable=True)
     delivery_fee_ksh = db.Column(db.Integer, nullable=True)
+    required_vehicle_category = db.Column(db.String(50), nullable=True)
     original_delivery_fee_ksh = db.Column(db.Integer, nullable=True)
+    proposed_price_ksh = db.Column(db.Integer, nullable=True)
+    minimum_delivery_fee_ksh = db.Column(db.Integer, nullable=True)
+    maximum_delivery_fee_ksh = db.Column(db.Integer, nullable=True)
     agreed_delivery_fee_ksh = db.Column(db.Integer, nullable=True)
     negotiation_status = db.Column(db.String(30), nullable=True)
     confirmed_at = db.Column(db.DateTime, nullable=True)
+    quest_published_at = db.Column(db.DateTime, nullable=True)
+    delivery_quote_id = db.Column(db.Integer, db.ForeignKey("delivery_quotes.id", ondelete="SET NULL"), nullable=True, unique=True)
     parcel_photo_url = db.Column(db.String(1000), nullable=True)
     route_duration_seconds = db.Column(db.Integer, nullable=True)
     route_polyline = db.Column(db.Text, nullable=True)
@@ -62,6 +68,18 @@ class Trip(db.Model):
     driver = db.relationship("Driver", back_populates="trips")
     customer = db.relationship("User", foreign_keys=[customer_id])
     earnings = db.relationship("Earnings", back_populates="trip", cascade="all, delete-orphan")
+    delivery_quote = db.relationship("DeliveryQuote")
+    negotiations = db.relationship(
+        "Negotiation",
+        back_populates="trip",
+        order_by="(Negotiation.updated_at, Negotiation.id)",
+    )
+    status_history = db.relationship(
+        "DeliveryStatusHistory",
+        back_populates="trip",
+        order_by="DeliveryStatusHistory.created_at",
+        cascade="all, delete-orphan",
+    )
     negotiation_events = db.relationship(
         "ParcelNegotiationEvent",
         back_populates="trip",
@@ -84,6 +102,7 @@ class Trip(db.Model):
             "customer_id": self.customer_id,
             "order_reference": self.order_reference,
             "order_type": self.order_type,
+            "vehicle_type": self.driver.vehicle_category if self.driver else None,
             "pickup_location": self.pickup_location,
             "destination": self.destination,
             "pickup_latitude": float(self.pickup_latitude) if self.pickup_latitude is not None else None,
@@ -99,10 +118,15 @@ class Trip(db.Model):
             "billable_miles": self.billable_miles,
             "rate_per_mile_ksh": float(self.rate_per_mile_ksh) if self.rate_per_mile_ksh is not None else None,
             "delivery_fee_ksh": self.delivery_fee_ksh,
+            "required_vehicle_category": self.required_vehicle_category,
             "original_delivery_fee_ksh": self.original_delivery_fee_ksh,
+            "proposed_price_ksh": self.proposed_price_ksh,
+            "minimum_delivery_fee_ksh": self.minimum_delivery_fee_ksh,
+            "maximum_delivery_fee_ksh": self.maximum_delivery_fee_ksh,
             "agreed_delivery_fee_ksh": self.agreed_delivery_fee_ksh,
             "negotiation_status": self.negotiation_status,
             "confirmed_at": self.confirmed_at.isoformat() if self.confirmed_at else None,
+            "quest_published_at": self.quest_published_at.isoformat() if self.quest_published_at else None,
             "parcel_photo_url": self.parcel_photo_url,
             "route_duration_seconds": self.route_duration_seconds,
             "route_polyline": self.route_polyline,
@@ -118,5 +142,52 @@ class Trip(db.Model):
             "delivery_instructions": self.delivery_instructions,
             "started_at": self.started_at.isoformat() if self.started_at else None,
             "completed_at": self.completed_at.isoformat() if self.completed_at else None,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class DeliveryQuote(db.Model):
+    __tablename__ = "delivery_quotes"
+
+    id = db.Column(db.Integer, primary_key=True)
+    sender_id = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    token_hash = db.Column(db.String(64), nullable=False, unique=True)
+    pickup_place_id = db.Column(db.String(512), nullable=False)
+    destination_place_id = db.Column(db.String(512), nullable=False)
+    distance_meters = db.Column(db.Integer, nullable=False)
+    distance_miles = db.Column(db.Numeric(10, 4), nullable=False)
+    billable_miles = db.Column(db.Integer, nullable=False)
+    rate_per_mile_ksh = db.Column(db.Numeric(12, 2), nullable=False)
+    delivery_fee_ksh = db.Column(db.Integer, nullable=False)
+    minimum_delivery_fee_ksh = db.Column(db.Integer, nullable=False)
+    maximum_delivery_fee_ksh = db.Column(db.Integer, nullable=False)
+    duration_seconds = db.Column(db.Integer, nullable=False)
+    route_polyline = db.Column(db.Text, nullable=False)
+    pickup = db.Column(db.JSON, nullable=False)
+    destination = db.Column(db.JSON, nullable=False)
+    created_at = db.Column(db.DateTime, default=utcnow, nullable=False)
+    expires_at = db.Column(db.DateTime, nullable=False)
+    used_at = db.Column(db.DateTime, nullable=True)
+
+
+class DeliveryStatusHistory(db.Model):
+    __tablename__ = "delivery_status_history"
+
+    id = db.Column(db.Integer, primary_key=True)
+    trip_id = db.Column(db.Integer, db.ForeignKey("trips.id", ondelete="CASCADE"), nullable=False, index=True)
+    actor_user_id = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    previous_status = db.Column(db.String(50), nullable=True)
+    status = db.Column(db.String(50), nullable=False)
+    created_at = db.Column(db.DateTime, default=utcnow, nullable=False)
+
+    trip = db.relationship("Trip", back_populates="status_history")
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "trip_id": self.trip_id,
+            "actor_user_id": self.actor_user_id,
+            "previous_status": self.previous_status,
+            "status": self.status,
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }

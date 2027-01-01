@@ -2,7 +2,7 @@ import json
 import logging
 import math
 import re
-from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
@@ -296,11 +296,15 @@ def calculate_delivery_pricing(distance_meters):
         int(distance_miles.to_integral_value(rounding=ROUND_CEILING)),
     )
     fee_ksh = billable_miles * int(RATE_PER_MILE_KSH)
+    minimum_fee_ksh = int((Decimal(fee_ksh) * Decimal("0.9")).to_integral_value(rounding=ROUND_CEILING))
+    maximum_fee_ksh = int((Decimal(fee_ksh) * Decimal("1.1")).to_integral_value(rounding=ROUND_FLOOR))
     return {
         "distance_miles": str(distance_miles.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)),
         "billable_miles": billable_miles,
         "rate_per_mile_ksh": str(RATE_PER_MILE_KSH),
         "delivery_fee_ksh": fee_ksh,
+        "minimum_delivery_fee_ksh": minimum_fee_ksh,
+        "maximum_delivery_fee_ksh": maximum_fee_ksh,
     }
 
 

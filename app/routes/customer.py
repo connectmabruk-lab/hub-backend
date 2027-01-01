@@ -1,6 +1,8 @@
+import hashlib
 import re
+import secrets
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 from flask import Blueprint, current_app, request
@@ -11,9 +13,20 @@ from sqlalchemy.exc import IntegrityError
 from app.extensions import db, limiter
 from app.models.driver import Driver
 from app.models.parcel_negotiation_event import ParcelNegotiationEvent
-from app.models.trip import Trip
+from app.models.negotiation import Negotiation
+from app.models.trip import DeliveryQuote, DeliveryStatusHistory, Trip
 from app.models.user import User
+from app.services.delivery_pricing import amount_within_delivery_bounds, negotiation_bounds
 from app.services.delivery_service import DeliveryRouteError, calculate_delivery_quote, resolve_google_place
+from app.services.negotiation_service import (
+    clean_offer_message,
+    create_offer,
+    negotiation_is_expired,
+    price_range_message,
+    record_trip_status,
+    serialize_negotiation,
+)
+from app.services.notification_service import create_notification, notify_eligible_drivers
 from app.services.parcel_negotiation import (
     ParcelNegotiationError,
     negotiation_snapshot,
@@ -21,6 +34,7 @@ from app.services.parcel_negotiation import (
     process_negotiation_action,
 )
 from app.utils.responses import error_response, paginate, success_response
+from app.services.vehicle_capacity import maximum_vehicle_weight_kg
 
 customer_bp = Blueprint("customer", __name__)
 PARCEL_CATEGORIES = {
@@ -79,7 +93,11 @@ def _quote_for_customer(user, place_payload, serializer):
         destination["latitude"],
         destination["longitude"],
     )
+    minimum_fee, maximum_fee = negotiation_bounds(route["delivery_fee_ksh"])
+    route.setdefault("minimum_delivery_fee_ksh", minimum_fee)
+    route.setdefault("maximum_delivery_fee_ksh", maximum_fee)
     signed_data = {
+        "nonce": secrets.token_urlsafe(16),
         "customer_id": user.id,
         **place_payload,
         "pickup": pickup,
@@ -114,6 +132,28 @@ def route_quote():
         quote = _quote_for_customer(user, place_payload, serializer)
     except DeliveryRouteError as error:
         return error_response(error.code, str(error), error.status)
+    now = datetime.now(timezone.utc)
+    quote_record = DeliveryQuote(
+        sender_id=user.id,
+        token_hash=hashlib.sha256(quote["quote_token"].encode("utf-8")).hexdigest(),
+        pickup_place_id=place_payload["pickup_place_id"],
+        destination_place_id=place_payload["destination_place_id"],
+        distance_meters=int(quote["distance_meters"]),
+        distance_miles=Decimal(str(quote["distance_miles"])),
+        billable_miles=int(quote["billable_miles"]),
+        rate_per_mile_ksh=Decimal(str(quote["rate_per_mile_ksh"])),
+        delivery_fee_ksh=int(quote["delivery_fee_ksh"]),
+        minimum_delivery_fee_ksh=int(quote["minimum_delivery_fee_ksh"]),
+        maximum_delivery_fee_ksh=int(quote["maximum_delivery_fee_ksh"]),
+        duration_seconds=int(quote["duration_seconds"]),
+        route_polyline=quote["route_polyline"],
+        pickup=quote["pickup"],
+        destination=quote["destination"],
+        created_at=now,
+        expires_at=now + timedelta(seconds=QUOTE_MAX_AGE_SECONDS),
+    )
+    db.session.add(quote_record)
+    db.session.commit()
     return success_response(quote)
 
 
@@ -135,15 +175,19 @@ def create_order():
     existing = Trip.query.filter_by(customer_id=user.id, idempotency_key=idempotency_key).first()
     if existing:
         return success_response({
-            "order": existing.to_dict(),
-            "negotiation": negotiation_snapshot(existing),
+            "order": _order_dict(existing),
+            "negotiation": _order_negotiation(existing),
+            "negotiations": _serialized_negotiations(existing),
         }, "Order already placed", 200)
 
     serializer = _quote_serializer()
     if not serializer:
         return error_response("not_configured", "Secure route quoting is not configured.", 503)
+    quote_token = data.get("quote_token")
+    if not isinstance(quote_token, str) or not quote_token:
+        return error_response("invalid_quote", "The route quote is invalid. Recalculate the route before placing the order.", 400)
     try:
-        quote_data = serializer.loads(data.get("quote_token") or "", max_age=QUOTE_MAX_AGE_SECONDS)
+        quote_data = serializer.loads(quote_token, max_age=QUOTE_MAX_AGE_SECONDS)
     except SignatureExpired:
         return error_response("quote_expired", "Your route quote expired. Recalculate the route before placing the order.", 409)
     except BadSignature:
@@ -163,6 +207,14 @@ def create_order():
         or not isinstance(destination, dict)
     ):
         return error_response("invalid_quote", "The route quote does not match your selected locations.", 400)
+    quote_record = DeliveryQuote.query.filter_by(
+        sender_id=user.id,
+        token_hash=hashlib.sha256(quote_token.encode("utf-8")).hexdigest(),
+        pickup_place_id=place_payload["pickup_place_id"],
+        destination_place_id=place_payload["destination_place_id"],
+    ).with_for_update().first()
+    if not quote_record:
+        return error_response("invalid_quote", "The route quote is invalid or belongs to another customer.", 400)
     try:
         quoted_route_values = {
             "distance_meters": int(quote_data["distance_meters"]),
@@ -172,6 +224,11 @@ def create_order():
     except (KeyError, TypeError, ValueError):
         return error_response("invalid_quote", "Recalculate the route before placing the order.", 400)
 
+    workflow = data.get("negotiation_workflow", "operator")
+    if workflow not in ("operator", "marketplace"):
+        return error_response("validation_error", "Choose a valid negotiation workflow.", 400)
+    marketplace_mode = workflow == "marketplace"
+
     category = data.get("parcel_category")
     try:
         weight = Decimal(str(data.get("parcel_weight_kg")))
@@ -179,11 +236,28 @@ def create_order():
         weight = Decimal("0")
     if not isinstance(category, str) or category not in PARCEL_CATEGORIES:
         return error_response("validation_error", "Select a valid parcel category.", 400)
-    if not weight.is_finite() or weight <= 0:
-        return error_response("validation_error", "Enter a parcel weight greater than zero.", 400)
+    if not weight.is_finite() or weight <= 0 or (marketplace_mode and weight > 1000):
+        return error_response("validation_error", "Enter a parcel weight within the supported range.", 400)
     proposed_price = parse_offer_amount(data.get("proposed_price_ksh", quote_data["delivery_fee_ksh"]))
     if proposed_price is None:
         return error_response("validation_error", "Enter a whole-number offer between KSh 1 and KSh 1,000,000.", 400)
+    minimum_fee = int(quote_data.get("minimum_delivery_fee_ksh") or quote_record.minimum_delivery_fee_ksh)
+    maximum_fee = int(quote_data.get("maximum_delivery_fee_ksh") or quote_record.maximum_delivery_fee_ksh)
+    if marketplace_mode and not amount_within_delivery_bounds(proposed_price, minimum_fee, maximum_fee):
+        return error_response(
+            "price_out_of_range",
+            f"Your offer must be between KSh {minimum_fee} and KSh {maximum_fee}.",
+            400,
+        )
+    required_vehicle_category = data.get("required_vehicle_category")
+    valid_vehicle_categories = {"bicycle", "motorbike", "van", "truck"}
+    if required_vehicle_category is not None and (
+        not isinstance(required_vehicle_category, str)
+        or required_vehicle_category not in valid_vehicle_categories
+    ):
+        return error_response("validation_error", "Choose a valid required vehicle category.", 400)
+    if marketplace_mode and required_vehicle_category and weight > maximum_vehicle_weight_kg(required_vehicle_category):
+        return error_response("vehicle_capacity", "The parcel is too heavy for the selected vehicle category.", 400)
 
     sender_name_value = data.get("sender_name") or user.full_name or ""
     recipient_name_value = data.get("recipient_name") or ""
@@ -235,6 +309,14 @@ def create_order():
             409,
         )
 
+    now = datetime.now(timezone.utc)
+    if (
+        quote_record.used_at is not None
+        or (quote_record.expires_at.replace(tzinfo=timezone.utc) if quote_record.expires_at.tzinfo is None else quote_record.expires_at)
+        <= now
+    ):
+        return error_response("quote_expired", "This route quote has already been used or expired. Recalculate the route.", 409)
+
     order = Trip(
         driver_id=None,
         customer_id=user.id,
@@ -248,15 +330,20 @@ def create_order():
         destination_latitude=destination["latitude"],
         destination_longitude=destination["longitude"],
         destination_place_id=destination["place_id"],
-        trip_status="pending_negotiation",
+        delivery_quote_id=quote_record.id,
+        trip_status="requested" if workflow == "marketplace" else "pending_negotiation",
         fare_amount_cents=int(current_route["delivery_fee_ksh"]) * 100,
         route_distance_meters=int(current_route["distance_meters"]),
         distance_miles=Decimal(current_route["distance_miles"]),
         billable_miles=int(current_route["billable_miles"]),
         rate_per_mile_ksh=Decimal(current_route["rate_per_mile_ksh"]),
         delivery_fee_ksh=int(current_route["delivery_fee_ksh"]),
+        required_vehicle_category=required_vehicle_category,
         original_delivery_fee_ksh=int(current_route["delivery_fee_ksh"]),
-        negotiation_status="awaiting_operator",
+        proposed_price_ksh=proposed_price,
+        minimum_delivery_fee_ksh=minimum_fee,
+        maximum_delivery_fee_ksh=maximum_fee,
+        negotiation_status="awaiting_driver" if workflow == "marketplace" else "awaiting_operator",
         parcel_photo_url=parcel_photo_url,
         route_duration_seconds=int(current_route["duration_seconds"]),
         route_polyline=current_route["route_polyline"],
@@ -275,27 +362,70 @@ def create_order():
     db.session.add(order)
     try:
         db.session.flush()
-        db.session.add(ParcelNegotiationEvent(
-            trip_id=order.id,
-            actor_user_id=user.id,
-            actor_role="customer",
-            action="offer",
-            amount_ksh=proposed_price,
-        ))
+        if workflow == "marketplace":
+            negotiation = Negotiation(
+                trip_id=order.id,
+                driver_id=None,
+                sender_id=user.id,
+                status="awaiting_driver",
+                current_offer_cents=proposed_price * 100,
+                expires_at=now + timedelta(hours=24),
+            )
+            db.session.add(negotiation)
+            db.session.flush()
+            create_offer(
+                negotiation,
+                offered_by="sender",
+                recipient_role="driver",
+                amount_ksh=proposed_price,
+            )
+            negotiation.status = "awaiting_driver"
+            db.session.add(DeliveryStatusHistory(
+                trip_id=order.id,
+                actor_user_id=user.id,
+                previous_status=None,
+                status="requested",
+            ))
+            create_notification(
+                user.id,
+                "parcel.request_submitted",
+                "Parcel request received",
+                f"Your parcel request {order.order_reference} is ready for driver offers.",
+                resource_type="parcel",
+                resource_id=order.id,
+                payload={"order_reference": order.order_reference},
+            )
+            notify_eligible_drivers(
+                order,
+                "parcel.request_created",
+                "New parcel request",
+                "A customer submitted a parcel request that may match your vehicle.",
+            )
+        else:
+            db.session.add(ParcelNegotiationEvent(
+                trip_id=order.id,
+                actor_user_id=user.id,
+                actor_role="customer",
+                action="offer",
+                amount_ksh=proposed_price,
+            ))
+        quote_record.used_at = now
         db.session.commit()
     except IntegrityError:
         db.session.rollback()
         existing = Trip.query.filter_by(customer_id=user.id, idempotency_key=idempotency_key).first()
         if existing:
             return success_response({
-                "order": existing.to_dict(),
-                "negotiation": negotiation_snapshot(existing),
+                "order": _order_dict(existing),
+                "negotiation": _order_negotiation(existing),
+                "negotiations": _serialized_negotiations(existing),
             }, "Order already placed", 200)
         raise
     return success_response({
-        "order": order.to_dict(),
-        "negotiation": negotiation_snapshot(order),
-    }, "Parcel request sent for price review", 201)
+        "order": _order_dict(order),
+        "negotiation": _order_negotiation(order),
+        "negotiations": _serialized_negotiations(order),
+    }, "Parcel request created", 201)
 
 
 @customer_bp.get("/customer/orders")
@@ -319,9 +449,10 @@ def get_order(order_id):
         return error_response("not_found", "Order not found", 404)
     driver = db.session.get(Driver, order.driver_id) if order.driver_id else None
     return success_response({
-        "order": order.to_dict(),
+        "order": _order_dict(order),
         "driver": _public_driver(driver),
-        "negotiation": negotiation_snapshot(order),
+        "negotiation": _order_negotiation(order),
+        "negotiations": _serialized_negotiations(order),
     })
 
 
@@ -335,6 +466,21 @@ def update_order_negotiation(order_id):
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return error_response("validation_error", "A valid negotiation action is required.", 400)
+    order = Trip.query.filter_by(
+        id=order_id,
+        customer_id=user.id,
+        order_type="parcel",
+    ).first()
+    if order and order.negotiations:
+        try:
+            updated, negotiation = _respond_to_marketplace_offer(order, user, data)
+        except ParcelNegotiationError as error:
+            return error_response(error.code, str(error), error.status)
+        return success_response({
+            "order": _order_dict(updated),
+            "negotiation": serialize_negotiation(negotiation),
+            "negotiations": _serialized_negotiations(updated),
+        }, "Negotiation updated")
     try:
         updated, negotiation, message = process_negotiation_action(
             order_id, user, "customer", data.get("action"), data.get("amount_ksh")
@@ -342,7 +488,7 @@ def update_order_negotiation(order_id):
     except ParcelNegotiationError as error:
         return error_response(error.code, str(error), error.status)
     return success_response({
-        "order": updated.to_dict(),
+        "order": _order_dict(updated),
         "negotiation": negotiation,
     }, message)
 
@@ -362,10 +508,199 @@ def track_order(order_reference):
         return error_response("not_found", "Delivery not found", 404)
     driver = db.session.get(Driver, order.driver_id) if order.driver_id else None
     return success_response({
-        "order": order.to_dict(),
+        "order": _order_dict(order),
         "driver": _public_driver(driver),
-        "negotiation": negotiation_snapshot(order),
+        "negotiation": _order_negotiation(order),
+        "negotiations": _serialized_negotiations(order),
     })
+
+
+@customer_bp.post("/customer/orders/<int:order_id>/publish")
+@jwt_required()
+def publish_parcel_quest(order_id):
+    user = _current_customer()
+    if not user:
+        return error_response("forbidden", "Customer account required", 403)
+    order = Trip.query.filter_by(
+        id=order_id,
+        customer_id=user.id,
+        order_type="parcel",
+    ).with_for_update().first()
+    if not order:
+        return error_response("not_found", "Delivery request not found", 404)
+    if order.trip_status != "requested" or order.driver_id is not None or order.confirmed_at is not None:
+        return error_response("already_published", "This delivery can no longer be published.", 409)
+    data = request.get_json(silent=True)
+    negotiation_id = data.get("negotiation_id") if isinstance(data, dict) else None
+    if negotiation_id is not None and (isinstance(negotiation_id, bool) or not isinstance(negotiation_id, int)):
+        return error_response("validation_error", "Select a valid agreed price.", 400)
+    if negotiation_id is None:
+        return error_response("validation_error", "Select an agreed driver offer before publishing.", 400)
+    negotiation = Negotiation.query.filter_by(
+        id=negotiation_id,
+        trip_id=order.id,
+        sender_id=user.id,
+    ).with_for_update().first()
+    if (
+        not negotiation
+        or negotiation.status != "agreed"
+        or not negotiation.offers
+        or negotiation.offers[-1].status != "accepted"
+        or negotiation.current_offer_cents is None
+    ):
+        return error_response("price_not_agreed", "Agree to a final price before publishing this delivery quest.", 409)
+    if negotiation_is_expired(negotiation):
+        db.session.commit()
+        return error_response("offer_expired", "The agreed offer has expired. Request a new offer before publishing.", 409)
+
+    now = datetime.now(timezone.utc)
+    order.agreed_delivery_fee_ksh = negotiation.current_offer_cents // 100
+    order.negotiation_status = "agreed"
+    order.fare_amount_cents = negotiation.current_offer_cents
+    order.quest_published_at = now
+    record_trip_status(order, "available", user.id)
+    for competing in Negotiation.query.filter(
+        Negotiation.trip_id == order.id,
+        Negotiation.id != negotiation.id,
+    ).with_for_update().all():
+        if competing.status in ("open", "awaiting_driver"):
+            competing.status = "cancelled"
+            if competing.offers and competing.offers[-1].status == "pending":
+                competing.offers[-1].status = "superseded"
+    create_notification(
+        user.id,
+        "quest.published",
+        "Delivery quest published",
+        f"Your agreed-price delivery {order.order_reference} is now available to eligible drivers.",
+        resource_type="parcel",
+        resource_id=order.id,
+        payload={"order_reference": order.order_reference},
+    )
+    notify_eligible_drivers(
+        order,
+        "quest.available",
+        "New delivery quest",
+        "A customer published an agreed-price parcel delivery matching your vehicle.",
+    )
+    db.session.commit()
+    return success_response({
+        "order": _order_dict(order),
+        "negotiation": serialize_negotiation(negotiation),
+        "negotiations": _serialized_negotiations(order),
+    }, "Delivery quest published")
+
+
+def _respond_to_marketplace_offer(order, user, data):
+    action = data.get("action")
+    if action not in ("accept", "counteroffer", "reject"):
+        raise ParcelNegotiationError("validation_error", "Invalid negotiation action.", 400)
+    negotiation_id = data.get("negotiation_id")
+    if negotiation_id is None:
+        raise ParcelNegotiationError("validation_error", "Select a driver offer to respond to.", 400)
+    if isinstance(negotiation_id, bool) or not isinstance(negotiation_id, int):
+        raise ParcelNegotiationError("validation_error", "A valid negotiation must be selected.", 400)
+    negotiation = Negotiation.query.filter_by(
+        id=negotiation_id,
+        trip_id=order.id,
+        sender_id=user.id,
+    ).with_for_update().first()
+    if not negotiation or not negotiation.driver_id or negotiation.status not in ("open", "agreed"):
+        raise ParcelNegotiationError("not_available", "There is no driver offer to respond to.", 409)
+    if order.trip_status != "requested" or order.driver_id is not None:
+        raise ParcelNegotiationError("not_available", "This delivery is no longer open for negotiation.", 409)
+    if negotiation_is_expired(negotiation):
+        db.session.commit()
+        raise ParcelNegotiationError("offer_expired", "This offer has expired.", 409)
+    offer = negotiation.offers[-1] if negotiation.offers else None
+    if not offer or offer.status != "pending" or offer.recipient_role != "customer" or offer.offered_by != "driver":
+        raise ParcelNegotiationError("not_available", "The current offer is no longer awaiting your response.", 409)
+
+    if action == "counteroffer":
+        amount = data.get("amount_ksh")
+        if not amount_within_delivery_bounds(amount, order.minimum_delivery_fee_ksh, order.maximum_delivery_fee_ksh):
+            raise ParcelNegotiationError("price_out_of_range", price_range_message(order), 400)
+        offer.status = "superseded"
+        create_offer(
+            negotiation,
+            offered_by="sender",
+            recipient_role="driver",
+            amount_ksh=amount,
+            message=clean_offer_message(data.get("message")),
+        )
+        _notify_marketplace(
+            negotiation.driver.user_id,
+            "Customer counteroffer",
+            "The customer sent a counteroffer for your delivery.",
+            "negotiation.counteroffer_received",
+            order,
+        )
+    elif action == "reject":
+        offer.status = "declined"
+        offer.responded_by_role = "sender"
+        negotiation.status = "rejected"
+        _notify_marketplace(
+            negotiation.driver.user_id,
+            "Offer declined",
+            "The customer declined your delivery offer.",
+            "negotiation.offer_declined",
+            order,
+        )
+    else:
+        offer.status = "accepted"
+        offer.responded_by_role = "sender"
+        negotiation.status = "agreed"
+        order.negotiation_status = "agreed"
+        order.agreed_delivery_fee_ksh = offer.amount_cents // 100
+        order.fare_amount_cents = offer.amount_cents
+        _notify_marketplace(
+            negotiation.driver.user_id,
+            "Offer accepted",
+            "The customer accepted your price. They can now publish the delivery quest.",
+            "negotiation.price_agreed",
+            order,
+        )
+    db.session.commit()
+    return order, negotiation
+
+
+def _order_negotiation(order):
+    if order.negotiations:
+        ordered = sorted(order.negotiations, key=lambda item: (item.updated_at, item.id), reverse=True)
+        selected = next(
+            (
+                item for item in ordered
+                if item.driver_id is not None and item.status in ("open", "agreed", "assigned")
+            ),
+            ordered[0],
+        )
+        return serialize_negotiation(selected)
+    return negotiation_snapshot(order)
+
+
+def _serialized_negotiations(order):
+    return [
+        serialize_negotiation(item)
+        for item in sorted(order.negotiations, key=lambda item: (item.updated_at, item.id), reverse=True)
+    ]
+
+
+def _order_dict(order):
+    result = order.to_dict()
+    if order.negotiations:
+        result["negotiations"] = _serialized_negotiations(order)
+    return result
+
+
+def _notify_marketplace(user_id, title, message, event_type, order):
+    create_notification(
+        user_id,
+        event_type,
+        title,
+        message,
+        resource_type="parcel",
+        resource_id=order.id,
+        payload={"order_reference": order.order_reference},
+    )
 
 
 def _public_driver(driver):

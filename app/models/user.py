@@ -19,7 +19,13 @@ class User(db.Model):
     created_at = db.Column(db.DateTime, default=utcnow, nullable=False)
     updated_at = db.Column(db.DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 
-    driver = db.relationship("Driver", back_populates="user", uselist=False, cascade="all, delete-orphan")
+    driver = db.relationship(
+        "Driver",
+        back_populates="user",
+        foreign_keys="Driver.user_id",
+        uselist=False,
+        cascade="all, delete-orphan",
+    )
     admin_logs = db.relationship("AuditLog", back_populates="admin_user", foreign_keys="AuditLog.admin_user_id")
     notifications = db.relationship("Notification", back_populates="user", cascade="all, delete-orphan")
 

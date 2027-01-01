@@ -3,6 +3,7 @@ import json
 import os
 import time
 import uuid
+from datetime import datetime, timezone
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -178,7 +179,9 @@ def upload_driver_document():
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "wb") as document:
         document.write(content)
-    setattr(user.driver, fields[kind], path)
+    driver = user.driver
+    setattr(driver, fields[kind], path)
+    setattr(driver, f"{kind}_uploaded_at", datetime.now(timezone.utc))
     db.session.commit()
     return success_response({"kind": kind}, "Document uploaded securely", 201)
 
