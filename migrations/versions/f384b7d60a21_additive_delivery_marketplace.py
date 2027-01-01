@@ -62,7 +62,7 @@ def upgrade():
         )
 
     op.create_table(
-        "negotiations",
+        "delivery_marketplace_negotiations",
         sa.Column("id", sa.Integer(), nullable=False),
         sa.Column("trip_id", sa.Integer(), nullable=False),
         sa.Column("driver_id", sa.Integer(), nullable=True),
@@ -76,15 +76,35 @@ def upgrade():
         sa.ForeignKeyConstraint(["sender_id"], ["users.id"], ondelete="CASCADE"),
         sa.ForeignKeyConstraint(["trip_id"], ["trips.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("trip_id", "driver_id", name="uq_negotiation_trip_driver"),
+        sa.UniqueConstraint(
+            "trip_id",
+            "driver_id",
+            name="uq_delivery_marketplace_negotiation_trip_driver",
+        ),
     )
-    op.create_index("ix_negotiations_trip_id", "negotiations", ["trip_id"])
-    op.create_index("ix_negotiations_driver_id", "negotiations", ["driver_id"])
-    op.create_index("ix_negotiations_sender_id", "negotiations", ["sender_id"])
-    op.create_index("ix_negotiations_status", "negotiations", ["status"])
+    op.create_index(
+        "ix_delivery_marketplace_negotiations_trip_id",
+        "delivery_marketplace_negotiations",
+        ["trip_id"],
+    )
+    op.create_index(
+        "ix_delivery_marketplace_negotiations_driver_id",
+        "delivery_marketplace_negotiations",
+        ["driver_id"],
+    )
+    op.create_index(
+        "ix_delivery_marketplace_negotiations_sender_id",
+        "delivery_marketplace_negotiations",
+        ["sender_id"],
+    )
+    op.create_index(
+        "ix_delivery_marketplace_negotiations_status",
+        "delivery_marketplace_negotiations",
+        ["status"],
+    )
 
     op.create_table(
-        "negotiation_offers",
+        "delivery_marketplace_negotiation_offers",
         sa.Column("id", sa.Integer(), nullable=False),
         sa.Column("negotiation_id", sa.Integer(), nullable=False),
         sa.Column("offered_by", sa.String(length=20), nullable=False),
@@ -94,10 +114,18 @@ def upgrade():
         sa.Column("status", sa.String(length=50), nullable=False),
         sa.Column("responded_by_role", sa.String(length=20), nullable=True),
         sa.Column("created_at", sa.DateTime(), nullable=False),
-        sa.ForeignKeyConstraint(["negotiation_id"], ["negotiations.id"], ondelete="CASCADE"),
+        sa.ForeignKeyConstraint(
+            ["negotiation_id"],
+            ["delivery_marketplace_negotiations.id"],
+            ondelete="CASCADE",
+        ),
         sa.PrimaryKeyConstraint("id"),
     )
-    op.create_index("ix_negotiation_offers_negotiation_id", "negotiation_offers", ["negotiation_id"])
+    op.create_index(
+        "ix_delivery_marketplace_negotiation_offers_negotiation_id",
+        "delivery_marketplace_negotiation_offers",
+        ["negotiation_id"],
+    )
 
     op.create_table(
         "delivery_status_history",
@@ -149,10 +177,30 @@ def upgrade():
 
 def downgrade():
     connection = op.get_bind()
-    has_negotiations = connection.execute(sa.text("SELECT 1 FROM negotiations LIMIT 1")).first()
+    tables = set(sa.inspect(connection).get_table_names())
+    negotiations_table = (
+        "delivery_marketplace_negotiations"
+        if "delivery_marketplace_negotiations" in tables
+        else "negotiations" if "negotiations" in tables else None
+    )
+    offers_table = (
+        "delivery_marketplace_negotiation_offers"
+        if "delivery_marketplace_negotiation_offers" in tables
+        else "negotiation_offers" if "negotiation_offers" in tables else None
+    )
+    has_negotiations = (
+        connection.execute(sa.text(f"SELECT 1 FROM {negotiations_table} LIMIT 1")).first()
+        if negotiations_table
+        else None
+    )
+    has_offers = (
+        connection.execute(sa.text(f"SELECT 1 FROM {offers_table} LIMIT 1")).first()
+        if offers_table
+        else None
+    )
     has_quotes = connection.execute(sa.text("SELECT 1 FROM delivery_quotes LIMIT 1")).first()
     has_status_history = connection.execute(sa.text("SELECT 1 FROM delivery_status_history LIMIT 1")).first()
-    if has_negotiations or has_quotes or has_status_history:
+    if has_negotiations or has_offers or has_quotes or has_status_history:
         raise RuntimeError("Marketplace data exists; refusing to discard it during downgrade.")
 
     with op.batch_alter_table("drivers") as batch_op:
@@ -176,13 +224,10 @@ def downgrade():
 
     op.drop_index("ix_delivery_status_history_trip_id", table_name="delivery_status_history")
     op.drop_table("delivery_status_history")
-    op.drop_index("ix_negotiation_offers_negotiation_id", table_name="negotiation_offers")
-    op.drop_table("negotiation_offers")
-    op.drop_index("ix_negotiations_status", table_name="negotiations")
-    op.drop_index("ix_negotiations_sender_id", table_name="negotiations")
-    op.drop_index("ix_negotiations_driver_id", table_name="negotiations")
-    op.drop_index("ix_negotiations_trip_id", table_name="negotiations")
-    op.drop_table("negotiations")
+    if offers_table:
+        op.drop_table(offers_table)
+    if negotiations_table:
+        op.drop_table(negotiations_table)
 
     with op.batch_alter_table("trips") as batch_op:
         batch_op.drop_index("ix_trips_parcel_dispatch")

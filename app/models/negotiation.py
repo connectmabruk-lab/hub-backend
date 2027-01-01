@@ -8,7 +8,7 @@ def utcnow():
 
 
 class Negotiation(db.Model):
-    __tablename__ = "negotiations"
+    __tablename__ = "delivery_marketplace_negotiations"
 
     id = db.Column(db.Integer, primary_key=True)
     trip_id = db.Column(db.Integer, db.ForeignKey("trips.id", ondelete="CASCADE"), nullable=False, index=True)
@@ -31,15 +31,24 @@ class Negotiation(db.Model):
     sender = db.relationship("User")
 
     __table_args__ = (
-        db.UniqueConstraint("trip_id", "driver_id", name="uq_negotiation_trip_driver"),
+        db.UniqueConstraint(
+            "trip_id",
+            "driver_id",
+            name="uq_delivery_marketplace_negotiation_trip_driver",
+        ),
     )
 
 
 class NegotiationOffer(db.Model):
-    __tablename__ = "negotiation_offers"
+    __tablename__ = "delivery_marketplace_negotiation_offers"
 
     id = db.Column(db.Integer, primary_key=True)
-    negotiation_id = db.Column(db.Integer, db.ForeignKey("negotiations.id", ondelete="CASCADE"), nullable=False, index=True)
+    negotiation_id = db.Column(
+        db.Integer,
+        db.ForeignKey("delivery_marketplace_negotiations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
     offered_by = db.Column(db.String(20), nullable=False)
     recipient_role = db.Column(db.String(20), nullable=False)
     amount_cents = db.Column(db.BigInteger, nullable=False)
