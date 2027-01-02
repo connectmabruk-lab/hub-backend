@@ -16,6 +16,7 @@ from app.models.parcel_negotiation_event import ParcelNegotiationEvent
 from app.models.negotiation import Negotiation
 from app.models.trip import DeliveryQuote, DeliveryStatusHistory, Trip
 from app.models.user import User
+from app.models.vehicle import Vehicle
 from app.services.delivery_pricing import amount_within_delivery_bounds, negotiation_bounds
 from app.services.delivery_service import DeliveryRouteError, calculate_delivery_quote, resolve_google_place
 from app.services.negotiation_service import (
@@ -258,6 +259,9 @@ def create_order():
         return error_response("validation_error", "Choose a valid required vehicle category.", 400)
     if marketplace_mode and required_vehicle_category and weight > maximum_vehicle_weight_kg(required_vehicle_category):
         return error_response("vehicle_capacity", "The parcel is too heavy for the selected vehicle category.", 400)
+    required_vehicle = Vehicle.query.filter_by(
+        vehicle_type=required_vehicle_category, is_active=True, status="active"
+    ).first() if required_vehicle_category else None
 
     sender_name_value = data.get("sender_name") or user.full_name or ""
     recipient_name_value = data.get("recipient_name") or ""
@@ -339,6 +343,7 @@ def create_order():
         rate_per_mile_ksh=Decimal(current_route["rate_per_mile_ksh"]),
         delivery_fee_ksh=int(current_route["delivery_fee_ksh"]),
         required_vehicle_category=required_vehicle_category,
+        vehicle_id=required_vehicle.id if required_vehicle else None,
         original_delivery_fee_ksh=int(current_route["delivery_fee_ksh"]),
         proposed_price_ksh=proposed_price,
         minimum_delivery_fee_ksh=minimum_fee,

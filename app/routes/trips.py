@@ -146,6 +146,7 @@ def accept_trip(trip_id):
     next_status = "driver_assigned" if order.trip_status == "awaiting_driver" else "accepted"
     record_trip_status(order, next_status, user.id)
     order.driver_id = locked_driver.id
+    order.vehicle_id = locked_driver.vehicle_id
     locked_driver.availability_status = "busy"
     order.confirmed_at = datetime.now(timezone.utc)
     db.session.commit()
@@ -265,7 +266,12 @@ def accept_delivery_quest(trip_id):
             Trip.trip_status == "available",
             Trip.driver_id.is_(None),
         )
-        .values(driver_id=locked_driver.id, trip_status="driver_assigned", confirmed_at=now)
+        .values(
+            driver_id=locked_driver.id,
+            vehicle_id=locked_driver.vehicle_id,
+            trip_status="driver_assigned",
+            confirmed_at=now,
+        )
         .execution_options(synchronize_session=False)
     )
     if claim.rowcount != 1:
@@ -273,6 +279,7 @@ def accept_delivery_quest(trip_id):
         return error_response("not_available", "This delivery quest has already been claimed.", 409)
 
     trip.driver_id = locked_driver.id
+    trip.vehicle_id = locked_driver.vehicle_id
     trip.confirmed_at = now
     record_trip_status(trip, "driver_assigned", user.id)
     locked_driver.availability_status = "busy"

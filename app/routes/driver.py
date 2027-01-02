@@ -9,12 +9,14 @@ from app.models.earnings import Earnings
 from app.models.quest import Quest
 from app.models.driver_quest import DriverQuest
 from app.models.notification import Notification
+from app.models.vehicle import Vehicle
 from app.utils.responses import success_response, error_response, paginate
 from app.security.decorators import require_driver
 from app.services.audit_service import log_audit
 from app.utils.validators import validate_phone
 from datetime import datetime, timezone
 from sqlalchemy import or_
+from app.services.vehicle_capacity import normalize_vehicle_category
 
 driver_bp = Blueprint("driver", __name__)
 
@@ -197,14 +199,34 @@ def submit_registration():
                 400,
             )
 
+    vehicle_category = normalize_vehicle_category(data.get("vehicle_category"))
+    if vehicle_category is None:
+        return error_response("validation_error", "Choose bicycle, motorbike, van, or truck", 400)
+    if Vehicle.query.filter_by(vehicle_type=vehicle_category, is_active=True, status="active").first() is None:
+        from app.services.vehicle_catalog import seed_vehicle_catalog
+        seed_vehicle_catalog()
+    vehicle = None
+    if data.get("vehicle_id") is not None:
+        try:
+            vehicle_id = int(data["vehicle_id"])
+        except (TypeError, ValueError):
+            return error_response("validation_error", "Invalid vehicle selection", 400)
+        vehicle = db.session.get(Vehicle, vehicle_id)
+        if not vehicle or not vehicle.is_active or vehicle.vehicle_type != vehicle_category:
+            return error_response("validation_error", "Select an active vehicle matching the chosen category", 400)
+    else:
+        vehicle = Vehicle.query.filter_by(
+            vehicle_type=vehicle_category, is_active=True, status="active"
+        ).first()
+        if not vehicle:
+            return error_response("vehicle_catalog_unavailable", "The selected vehicle category is not registered. Please try again.", 409)
+
     driver.full_name = full_name.strip()
     driver.phone_number = phone.strip()
     driver.age = age
     driver.vehicle_plate = vehicle_plate.strip().upper()
-    vehicle_category = data.get("vehicle_category")
-    if vehicle_category is not None and not isinstance(vehicle_category, str):
-        return error_response("validation_error", "Invalid vehicle category", 400)
-    driver.vehicle_category = vehicle_category.strip()[:100] or None if vehicle_category else None
+    driver.vehicle_category = vehicle_category
+    driver.vehicle_id = vehicle.id
     driver.verification_status = "pending_verification"
     now = datetime.now(timezone.utc)
     driver.verification_submitted_at = now

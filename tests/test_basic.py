@@ -30,6 +30,14 @@ def test_integrations_status(client):
     j = r.get_json()
     assert "google_maps" in j
 
+def test_vehicle_catalog_contains_all_supported_categories(client):
+    response = client.get("/api/v1/vehicles")
+    assert response.status_code == 200
+    vehicles = response.get_json()["data"]["items"]
+    assert {vehicle["vehicle_type"] for vehicle in vehicles} == {
+        "truck", "van", "motorbike", "bicycle",
+    }
+
 def test_forgot_password_reports_unconfigured_recovery(client):
     r = client.post("/api/v1/auth/forgot-password", json={"email": "driver@example.com"})
     assert r.status_code == 503
