@@ -238,6 +238,7 @@ def accept_delivery_quest(trip_id):
         )
         .values(
             driver_id=driver.id,
+            vehicle_id=driver.vehicle_id,
             trip_status="driver_assigned",
             confirmed_at=now,
         )

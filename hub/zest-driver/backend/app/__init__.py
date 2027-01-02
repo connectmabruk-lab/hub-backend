@@ -65,6 +65,7 @@ def create_app(config_object=Config):
     from app.routes.settings import settings_bp
     from app.routes.admin import admin_bp
     from app.routes.health import health_bp
+    from app.routes.vehicles import vehicles_bp
 
     app.register_blueprint(health_bp)
     app.register_blueprint(auth_bp, url_prefix="/api/v1")
@@ -78,6 +79,15 @@ def create_app(config_object=Config):
     app.register_blueprint(uploads_bp, url_prefix="/api/v1")
     app.register_blueprint(settings_bp, url_prefix="/api/v1")
     app.register_blueprint(admin_bp, url_prefix="/api/v1")
+    app.register_blueprint(vehicles_bp, url_prefix="/api/v1")
+    app.register_blueprint(vehicles_bp, name="vehicles_alias", url_prefix="/api")
+
+    @app.cli.command("seed-vehicles")
+    def seed_vehicles_command():
+        """Create or update the four supported vehicle catalog records."""
+        from app.services.vehicle_catalog import seed_vehicle_catalog
+        seed_vehicle_catalog()
+        print("Vehicle catalog seeded.")
 
     @app.get("/")
     def root():

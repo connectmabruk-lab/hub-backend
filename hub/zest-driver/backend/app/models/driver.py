@@ -21,6 +21,7 @@ class Driver(db.Model):
     vehicle_photo_path = db.Column(db.String(500), nullable=True)
     vehicle_plate = db.Column(db.String(50), nullable=True)
     vehicle_category = db.Column(db.String(100), nullable=True)
+    vehicle_id = db.Column(db.Integer, db.ForeignKey("vehicles.id", ondelete="SET NULL"), nullable=True, index=True)
     verification_status = db.Column(db.String(50), nullable=False, default="incomplete")
     verification_submitted_at = db.Column(db.DateTime, nullable=True)
     verification_reviewed_at = db.Column(db.DateTime, nullable=True)
@@ -42,6 +43,7 @@ class Driver(db.Model):
     trips = db.relationship("Trip", back_populates="driver", cascade="all, delete-orphan")
     earnings = db.relationship("Earnings", back_populates="driver", cascade="all, delete-orphan")
     driver_quests = db.relationship("DriverQuest", back_populates="driver", cascade="all, delete-orphan")
+    vehicle = db.relationship("Vehicle", back_populates="drivers")
 
     def to_dict(self):
         return {
@@ -53,6 +55,8 @@ class Driver(db.Model):
             "profile_image": self.profile_image,
             "vehicle_plate": self.vehicle_plate,
             "vehicle_category": self.vehicle_category,
+            "vehicle_id": self.vehicle_id,
+            "vehicle": self.vehicle.to_dict() if self.vehicle else None,
             "documents_submitted": {
                 "passport_photo": bool(self.passport_photo_path),
                 "licence_front": bool(self.licence_front_path),

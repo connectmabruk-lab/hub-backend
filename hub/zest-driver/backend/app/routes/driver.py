@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from sqlalchemy import or_
 from app.services.vehicle_capacity import normalize_vehicle_category
 from app.services.private_documents import has_required_driver_documents
+from app.models.vehicle import Vehicle
 
 driver_bp = Blueprint("driver", __name__)
 
@@ -183,6 +184,22 @@ def submit_registration():
     vehicle_category = normalize_vehicle_category(data.get("vehicle_category"))
     if vehicle_category is None:
         return error_response("validation_error", "Choose bicycle, motorbike, van, or truck", 400)
+    if Vehicle.query.filter_by(vehicle_type=vehicle_category, is_active=True, status="active").first() is None:
+        from app.services.vehicle_catalog import seed_vehicle_catalog
+        seed_vehicle_catalog()
+    vehicle = None
+    if data.get("vehicle_id") is not None:
+        try:
+            vehicle_id = int(data["vehicle_id"])
+        except (TypeError, ValueError):
+            return error_response("validation_error", "Invalid vehicle selection", 400)
+        vehicle = db.session.get(Vehicle, vehicle_id)
+        if not vehicle or not vehicle.is_active or vehicle.vehicle_type != vehicle_category:
+            return error_response("validation_error", "Select an active vehicle matching the chosen category", 400)
+    else:
+        vehicle = Vehicle.query.filter_by(vehicle_type=vehicle_category, is_active=True, status="active").first()
+        if not vehicle:
+            return error_response("vehicle_catalog_unavailable", "The selected vehicle category is not registered. Please try again.", 409)
     if driver.verification_status in ("pending", "pending_verification", "approved", "suspended"):
         return error_response("already_submitted", "This application cannot be resubmitted in its current state", 409)
     if not has_required_driver_documents(driver):
@@ -194,6 +211,7 @@ def submit_registration():
     driver.age = age
     driver.vehicle_plate = vehicle_plate
     driver.vehicle_category = vehicle_category
+    driver.vehicle_id = vehicle.id
     driver.verification_status = "pending_verification"
     driver.verification_submitted_at = datetime.now(timezone.utc)
     driver.verification_reviewed_at = None

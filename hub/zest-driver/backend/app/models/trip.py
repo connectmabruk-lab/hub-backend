@@ -46,6 +46,7 @@ class Trip(db.Model):
     rate_per_mile_ksh = db.Column(db.Numeric(12, 2), nullable=True)
     delivery_fee_ksh = db.Column(db.Integer, nullable=True)
     required_vehicle_category = db.Column(db.String(50), nullable=True)
+    vehicle_id = db.Column(db.Integer, db.ForeignKey("vehicles.id", ondelete="SET NULL"), nullable=True, index=True)
     original_delivery_fee_ksh = db.Column(db.Integer, nullable=True)
     proposed_price_ksh = db.Column(db.Integer, nullable=True)
     minimum_delivery_fee_ksh = db.Column(db.Integer, nullable=True)
@@ -71,6 +72,7 @@ class Trip(db.Model):
     created_at = db.Column(db.DateTime, default=utcnow, nullable=False)
 
     driver = db.relationship("Driver", back_populates="trips")
+    vehicle = db.relationship("Vehicle", back_populates="trips")
     delivery_quote = db.relationship("DeliveryQuote")
     negotiations = db.relationship(
         "Negotiation",
@@ -112,6 +114,8 @@ class Trip(db.Model):
             "rate_per_mile_ksh": float(self.rate_per_mile_ksh) if self.rate_per_mile_ksh is not None else None,
             "delivery_fee_ksh": self.delivery_fee_ksh,
             "required_vehicle_category": self.required_vehicle_category,
+            "vehicle_id": self.vehicle_id,
+            "vehicle": self.vehicle.to_dict() if self.vehicle else None,
             "original_delivery_fee_ksh": self.original_delivery_fee_ksh,
             "proposed_price_ksh": self.proposed_price_ksh,
             "minimum_delivery_fee_ksh": self.minimum_delivery_fee_ksh,

@@ -12,6 +12,7 @@ from app.extensions import db
 from app.models.negotiation import Negotiation
 from app.models.trip import DeliveryQuote, DeliveryStatusHistory, Trip
 from app.models.user import User
+from app.models.vehicle import Vehicle
 from app.services.delivery_pricing import amount_within_delivery_bounds
 from app.services.negotiation_service import create_offer, record_trip_status, serialize_negotiation
 from app.services.notification_service import create_notification, notify_eligible_drivers
@@ -148,6 +149,14 @@ def create_parcel_order():
     if not _valid_location(pickup) or not _valid_location(destination):
         return error_response("invalid_quote", "The route quote has incomplete location details", 409)
 
+    required_vehicle = None
+    if required_vehicle_category:
+        required_vehicle = Vehicle.query.filter_by(
+            vehicle_type=required_vehicle_category,
+            is_active=True,
+            status="active",
+        ).first()
+
     trip = Trip(
         sender_id=user.id,
         order_type="parcel",
@@ -168,6 +177,7 @@ def create_parcel_order():
         rate_per_mile_ksh=quote.rate_per_mile_ksh,
         delivery_fee_ksh=quote.delivery_fee_ksh,
         required_vehicle_category=required_vehicle_category,
+        vehicle_id=required_vehicle.id if required_vehicle else None,
         original_delivery_fee_ksh=quote.delivery_fee_ksh,
         proposed_price_ksh=proposed_price,
         minimum_delivery_fee_ksh=quote.minimum_delivery_fee_ksh,

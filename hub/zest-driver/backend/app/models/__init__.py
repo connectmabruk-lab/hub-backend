@@ -9,6 +9,7 @@ from app.models.app_settings import AppSettings
 from app.models.audit_log import AuditLog
 from app.models.announcement import Announcement
 from app.models.negotiation import Negotiation, NegotiationOffer
+from app.models.vehicle import Vehicle
 
 __all__ = [
     "User",
@@ -25,4 +26,5 @@ __all__ = [
     "Announcement",
     "Negotiation",
     "NegotiationOffer",
+    "Vehicle",
 ]

@@ -24,6 +24,13 @@ def test_register_and_login(client):
     })
     assert r2.status_code == 200
 
+def test_vehicle_catalog_has_all_supported_categories(client):
+    r = client.get("/api/v1/vehicles")
+    assert r.status_code == 200
+    vehicles = r.get_json()["data"]["items"]
+    assert {vehicle["vehicle_type"] for vehicle in vehicles} == {"truck", "van", "motorbike", "bicycle"}
+    assert all(vehicle["cargo_capacity_kg"] > 0 for vehicle in vehicles)
+
 def test_integrations_status(client):
     r = client.get("/api/v1/integrations/status")
     assert r.status_code == 200
