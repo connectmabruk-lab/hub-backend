@@ -1,18 +1,22 @@
 from datetime import datetime, timedelta, timezone
+import logging
+import math
 
 from flask import Blueprint, request
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from sqlalchemy import and_, or_, update
 from sqlalchemy.exc import IntegrityError
 
-from app.extensions import db
+from app.extensions import db, limiter
 from app.models.user import User
 from app.models.driver import Driver
 from app.models.negotiation import Negotiation, NegotiationOffer
 from app.models.trip import Trip
+from app.models.driver_location import DriverLocation
 from app.utils.responses import success_response, error_response, paginate
 from app.security.decorators import require_approved_driver
 from app.services.delivery_pricing import amount_within_delivery_bounds
+from app.services.delivery_service import DeliveryRouteError, calculate_driving_route, valid_coordinates
 from app.services.negotiation_service import (
     clean_offer_message,
     create_offer,
@@ -29,6 +33,7 @@ from app.services.vehicle_capacity import (
 )
 
 trips_bp = Blueprint("trips", __name__)
+logger = logging.getLogger(__name__)
 
 
 def _current_driver():
@@ -159,7 +164,7 @@ def update_trip_status(trip_id):
     user, driver = _current_driver()
     if not driver or user.role != "driver":
         return error_response("not_found", "Driver profile not found", 404)
-    order = db.session.get(Trip, trip_id)
+    order = Trip.query.filter_by(id=trip_id).with_for_update().first()
     if not order or order.driver_id != driver.id:
         return error_response("not_found", "Trip not found", 404)
 
@@ -186,8 +191,115 @@ def update_trip_status(trip_id):
     if next_status in ("completed", "delivered", "cancelled"):
         order.completed_at = now
         driver.availability_status = "online"
+        DriverLocation.query.filter_by(driver_id=driver.id, trip_id=order.id).delete()
+    if order.customer_id:
+        status_label = next_status.replace("_", " ")
+        create_notification(
+            order.customer_id,
+            "trip.status_updated",
+            "Delivery status updated",
+            f"Your delivery {order.order_reference or f'#{order.id}'} is now {status_label}.",
+            resource_type="parcel",
+            resource_id=order.id,
+            payload={"order_reference": order.order_reference, "trip_status": next_status},
+        )
     db.session.commit()
     return success_response({"trip": order.to_dict()}, "Trip status updated")
+
+
+@trips_bp.post("/driver/trips/<int:trip_id>/location")
+@jwt_required()
+@require_approved_driver
+@limiter.limit("6/minute")
+def update_driver_location(trip_id):
+    user, driver = _current_driver()
+    if not user or user.role != "driver" or not driver:
+        return error_response("not_found", "Driver profile not found", 404)
+    if driver.verification_status != "approved":
+        return error_response("forbidden", "Only approved drivers can share delivery location.", 403)
+
+    trip = Trip.query.filter_by(id=trip_id, driver_id=driver.id, order_type="parcel").first()
+    if not trip:
+        return error_response("not_found", "Active delivery not found.", 404)
+    active_statuses = {
+        "driver_assigned", "pickup_in_progress", "accepted", "arrived",
+        "picked_up", "in_transit", "in_progress",
+    }
+    if trip.trip_status not in active_statuses:
+        return error_response("conflict", "Location can only be shared during an active delivery.", 409)
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return error_response("validation_error", "A valid GPS location is required.", 400)
+    latitude = data.get("latitude")
+    longitude = data.get("longitude")
+    accuracy = data.get("accuracy_meters")
+    if (
+        isinstance(latitude, bool) or isinstance(longitude, bool)
+        or not valid_coordinates(latitude, longitude)
+    ):
+        return error_response("validation_error", "Provide valid GPS coordinates.", 400)
+    if accuracy is not None and (
+        isinstance(accuracy, bool)
+        or not isinstance(accuracy, (int, float))
+        or not math.isfinite(accuracy)
+        or accuracy < 0
+        or accuracy > 10000
+    ):
+        return error_response("validation_error", "GPS accuracy must be between 0 and 10000 meters.", 400)
+
+    route_leg = trip.trip_status in {"picked_up", "in_transit", "in_progress"}
+    if route_leg:
+        destination = (trip.destination_latitude, trip.destination_longitude)
+    else:
+        destination = (trip.pickup_latitude, trip.pickup_longitude)
+    route = None
+    route_error = None
+    if all(value is not None for value in destination):
+        try:
+            route = calculate_driving_route(latitude, longitude, *destination)
+        except DeliveryRouteError as error:
+            route_error = {"code": error.code, "message": str(error)}
+            logger.warning("Live route unavailable for trip %s: %s", trip.id, error.code)
+    else:
+        route_error = {
+            "code": "route_coordinates_unavailable",
+            "message": "A route and ETA are unavailable for this delivery.",
+        }
+
+    trip = (
+        Trip.query.filter_by(id=trip_id, driver_id=driver.id, order_type="parcel")
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
+    if not trip or trip.trip_status not in active_statuses:
+        return error_response("conflict", "Location can only be shared during an active delivery.", 409)
+    current_route_leg = trip.trip_status in {"picked_up", "in_transit", "in_progress"}
+    if current_route_leg != route_leg:
+        route = None
+        route_error = {
+            "code": "trip_status_changed",
+            "message": "The delivery stage changed. A fresh route will be available with the next GPS update.",
+        }
+
+    location = DriverLocation.query.filter_by(driver_id=driver.id).first()
+    if location is None:
+        location = DriverLocation(driver_id=driver.id, trip_id=trip.id)
+        db.session.add(location)
+    location.trip_id = trip.id
+    location.latitude = float(latitude)
+    location.longitude = float(longitude)
+    location.accuracy_meters = float(accuracy) if accuracy is not None else None
+    location.remaining_distance_meters = route["distance_meters"] if route else None
+    location.remaining_duration_seconds = route["duration_seconds"] if route else None
+    location.route_polyline = route["route_polyline"] if route else None
+    location.updated_at = datetime.now(timezone.utc)
+    db.session.commit()
+    return success_response({
+        "location": location.to_dict(),
+        "route_error": route_error,
+    }, "Delivery location updated")
 
 
 @trips_bp.get("/trips/history")

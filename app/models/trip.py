@@ -104,7 +104,13 @@ class Trip(db.Model):
             "customer_id": self.customer_id,
             "order_reference": self.order_reference,
             "order_type": self.order_type,
-            "vehicle_type": self.driver.vehicle_category if self.driver else None,
+            "vehicle_type": (
+                self.vehicle.vehicle_type
+                if self.vehicle
+                else self.driver.vehicle_category
+                if self.driver
+                else self.required_vehicle_category
+            ),
             "pickup_location": self.pickup_location,
             "destination": self.destination,
             "pickup_latitude": float(self.pickup_latitude) if self.pickup_latitude is not None else None,

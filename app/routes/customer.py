@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db, limiter
 from app.models.driver import Driver
+from app.models.driver_location import DriverLocation
 from app.models.parcel_negotiation_event import ParcelNegotiationEvent
 from app.models.negotiation import Negotiation
 from app.models.trip import DeliveryQuote, DeliveryStatusHistory, Trip
@@ -456,6 +457,7 @@ def get_order(order_id):
     return success_response({
         "order": _order_dict(order),
         "driver": _public_driver(driver),
+        "driver_location": _active_driver_location(order),
         "negotiation": _order_negotiation(order),
         "negotiations": _serialized_negotiations(order),
     })
@@ -515,6 +517,7 @@ def track_order(order_reference):
     return success_response({
         "order": _order_dict(order),
         "driver": _public_driver(driver),
+        "driver_location": _active_driver_location(order),
         "negotiation": _order_negotiation(order),
         "negotiations": _serialized_negotiations(order),
     })
@@ -716,3 +719,17 @@ def _public_driver(driver):
         "profile_image": driver.profile_image,
         "rating": float(driver.rating) if driver.rating is not None else None,
     }
+
+
+def _active_driver_location(order):
+    active_statuses = {
+        "driver_assigned", "pickup_in_progress", "accepted", "arrived",
+        "picked_up", "in_transit", "in_progress",
+    }
+    if order.trip_status not in active_statuses or not order.driver_id:
+        return None
+    location = DriverLocation.query.filter_by(
+        driver_id=order.driver_id,
+        trip_id=order.id,
+    ).first()
+    return location.to_dict() if location else None

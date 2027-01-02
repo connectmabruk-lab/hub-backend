@@ -309,23 +309,37 @@ def calculate_delivery_pricing(distance_meters):
 
 
 def calculate_delivery_quote(pickup_latitude, pickup_longitude, destination_latitude, destination_longitude):
+    route = calculate_driving_route(
+        pickup_latitude,
+        pickup_longitude,
+        destination_latitude,
+        destination_longitude,
+    )
+    pricing = calculate_delivery_pricing(route["distance_meters"])
+    return {
+        **route,
+        **pricing,
+    }
+
+
+def calculate_driving_route(origin_latitude, origin_longitude, destination_latitude, destination_longitude):
     api_key = _server_api_key()
     if not api_key:
         logger.error("Google Maps server key is not configured.")
         raise DeliveryRouteError(
             "google_maps_not_configured",
-            "Google Maps route pricing is not configured.",
+            "Google Maps routing is not configured.",
             503,
         )
-    if not valid_coordinates(pickup_latitude, pickup_longitude) or not valid_coordinates(
+    if not valid_coordinates(origin_latitude, origin_longitude) or not valid_coordinates(
         destination_latitude, destination_longitude
     ):
-        raise DeliveryRouteError("invalid_location", "Select valid pickup and delivery locations.", 422)
+        raise DeliveryRouteError("invalid_location", "Select valid route locations.", 422)
 
     payload = {
         "origin": {"location": {"latLng": {
-            "latitude": float(pickup_latitude),
-            "longitude": float(pickup_longitude),
+            "latitude": float(origin_latitude),
+            "longitude": float(origin_longitude),
         }}},
         "destination": {"location": {"latLng": {
             "latitude": float(destination_latitude),
@@ -376,10 +390,8 @@ def calculate_delivery_quote(pickup_latitude, pickup_longitude, destination_lati
             422,
         )
 
-    pricing = calculate_delivery_pricing(distance_meters)
     return {
         "distance_meters": distance_meters,
-        **pricing,
         "duration_seconds": duration_seconds,
         "route_polyline": polyline,
     }

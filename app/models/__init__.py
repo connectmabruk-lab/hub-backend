@@ -11,6 +11,7 @@ from app.models.announcement import Announcement
 from app.models.parcel_negotiation_event import ParcelNegotiationEvent
 from app.models.negotiation import Negotiation, NegotiationOffer
 from app.models.vehicle import Vehicle
+from app.models.driver_location import DriverLocation
 
 __all__ = [
     "User",
@@ -29,4 +30,5 @@ __all__ = [
     "Negotiation",
     "NegotiationOffer",
     "Vehicle",
+    "DriverLocation",
 ]

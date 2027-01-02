@@ -38,7 +38,7 @@ Driver onboarding uploads JPEG, PNG, or WebP identity and vehicle images through
 
 Configure Render to deploy this repository's `main` branch with Dockerfile path `./Dockerfile` and Docker context `.`. For a single-instance Render Free service without a pre-deploy command or shell, set the service's Start Command to `./start.sh`. It applies pending migrations before starting Gunicorn. Use a pre-deploy command or a one-off migration job instead when running multiple instances.
 
-Customer tracking polls the existing trip record every 15 seconds; driver phone numbers and live GPS positions are not exposed by the customer tracking API.
+While a delivery is active, an approved assigned driver's browser shares GPS updates through `POST /api/v1/driver/trips/<id>/location` (at most once every 20 seconds from the web app; the API is rate-limited to six requests per minute). The API stores only the driver's latest location and calculates remaining road distance, ETA, and route geometry through the server-side Google Routes API. The owning customer can read that live location from the order detail and tracking endpoints; another customer cannot. The customer map marks updates older than 90 seconds as potentially stale. Location records are deleted when the trip is delivered, completed, or cancelled. GPS sharing requires browser location permission and stops when the driver's active trip ends. Driver phone numbers remain private.
 
 ## Run locally
 
